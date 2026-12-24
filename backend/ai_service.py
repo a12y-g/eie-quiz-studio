@@ -12,6 +12,12 @@ from db import MEDIA_DIR, get_settings, now_iso
 from doc_parser import chunk_text, resize_image_bytes
 
 
+JUDGMENT_JSON_RULE = (
+    '判断题请输出 "qtype": "single"，"options" 固定为 ["A. 对", "B. 错"]，'
+    '"answer" 填 "A"（对/√/正确）或 "B"（错/×/错误）；不要只写 √/×。'
+)
+
+
 def _build_http_client(timeout: float) -> Optional[httpx.Client]:
     """
     Work around httpx failing on bracketed IPv6 entries like `[::1]` inside NO_PROXY.
@@ -238,6 +244,7 @@ def parse_page_image_to_questions(
 要求：
 1. `qtype` 判断规则：
    - 单选题 -> `single`
+   - 判断题 -> `single`，`options` 固定为 ["A. 对", "B. 错"]，`answer` 填 A（对/√/正确）或 B（错/×/错误）
    - 填空题 -> `fill`
    - 要求“画出/绘制/作出电路图、等效电路、波形图、波特图、AVL树、哈夫曼树、最小生成树、流程图”的题 -> `drawing`
    - 简答、计算、分析、证明、代码编写题 -> `short`
@@ -331,6 +338,8 @@ def parse_docx_text_to_questions(
     }}
   ]
 }}
+
+{JUDGMENT_JSON_RULE}
 
 原文（第 {idx}/{len(chunks)} 段）：
 {part}
@@ -444,6 +453,7 @@ def _parse_text_chunks(
     }}
   ]
 }}
+{JUDGMENT_JSON_RULE}
 {extra_requirements}{page_rule}
 
 原文（第 {idx}/{len(chunks)} 段）：
@@ -593,7 +603,8 @@ def _parse_exam_pair(
 2. 不要把参考答案部分里重复出现的题目再提取一遍；答案里出现题号但没有题干的，不要凭空补题干。
 3. 题干、选项、公式尽量保留原意并用 LaTeX（$...$）；代码用 Markdown 代码块。
 4. 如果某一题在参考答案中找不到对应答案，`answer`、`analysis` 留空。
-5. 严格只输出合法 JSON 对象：
+5. {JUDGMENT_JSON_RULE}
+6. 严格只输出合法 JSON 对象：
 {{
   "questions": [
     {{

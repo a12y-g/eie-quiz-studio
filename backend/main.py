@@ -51,6 +51,7 @@ from doc_parser import (
     save_upload_file,
     try_convert_word_to_pdf_windows,
 )
+from question_normalizer import normalize_judgment_question
 from seed_data import seed_initial_data
 
 FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
@@ -1349,22 +1350,22 @@ def parse_pdf_page(payload: ParsePageReq):
         qtype = str(item.get("qtype", "short")).strip().lower()
         if qtype not in ("single", "fill", "short", "drawing"):
             qtype = "short"
-        normalized.append(
-            {
-                "qtype": qtype,
-                "subject": str(item.get("subject") or payload.default_subject).strip(),
-                "chapter": str(item.get("chapter") or "").strip(),
-                "difficulty": int(item.get("difficulty") or 2),
-                "prompt": str(item.get("prompt") or "").strip(),
-                "options": item.get("options") if isinstance(item.get("options"), list) else [],
-                "answer": str(item.get("answer") or "").strip(),
-                "analysis": str(item.get("analysis") or "").strip(),
-                "rubric": str(item.get("rubric") or "").strip(),
-                "image_path": image_path or "",
-                "tags": item.get("tags") if isinstance(item.get("tags"), list) else [],
-                "page_number": payload.page_number,
-            }
-        )
+        normalized_item = {
+            "qtype": qtype,
+            "subject": str(item.get("subject") or payload.default_subject).strip(),
+            "chapter": str(item.get("chapter") or "").strip(),
+            "difficulty": int(item.get("difficulty") or 2),
+            "prompt": str(item.get("prompt") or "").strip(),
+            "options": item.get("options") if isinstance(item.get("options"), list) else [],
+            "answer": str(item.get("answer") or "").strip(),
+            "analysis": str(item.get("analysis") or "").strip(),
+            "rubric": str(item.get("rubric") or "").strip(),
+            "image_path": image_path or "",
+            "tags": item.get("tags") if isinstance(item.get("tags"), list) else [],
+            "page_number": payload.page_number,
+        }
+        normalize_judgment_question(normalized_item)
+        normalized.append(normalized_item)
     return {"page_number": payload.page_number, "questions": normalized}
 
 
@@ -1409,22 +1410,22 @@ def parse_pdf_text(payload: ParsePdfTextReq):
             page_number = int(page_number) if page_number is not None else None
         except (TypeError, ValueError):
             page_number = None
-        normalized.append(
-            {
-                "qtype": qtype,
-                "subject": str(item.get("subject") or payload.default_subject).strip(),
-                "chapter": str(item.get("chapter") or "").strip(),
-                "difficulty": int(item.get("difficulty") or 2),
-                "prompt": str(item.get("prompt") or "").strip(),
-                "options": item.get("options") if isinstance(item.get("options"), list) else [],
-                "answer": str(item.get("answer") or "").strip(),
-                "analysis": str(item.get("analysis") or "").strip(),
-                "rubric": str(item.get("rubric") or "").strip(),
-                "image_path": str(item.get("image_path") or "").strip(),
-                "tags": item.get("tags") if isinstance(item.get("tags"), list) else [],
-                "page_number": page_number if page_number and page_number > 0 else None,
-            }
-        )
+        normalized_item = {
+            "qtype": qtype,
+            "subject": str(item.get("subject") or payload.default_subject).strip(),
+            "chapter": str(item.get("chapter") or "").strip(),
+            "difficulty": int(item.get("difficulty") or 2),
+            "prompt": str(item.get("prompt") or "").strip(),
+            "options": item.get("options") if isinstance(item.get("options"), list) else [],
+            "answer": str(item.get("answer") or "").strip(),
+            "analysis": str(item.get("analysis") or "").strip(),
+            "rubric": str(item.get("rubric") or "").strip(),
+            "image_path": str(item.get("image_path") or "").strip(),
+            "tags": item.get("tags") if isinstance(item.get("tags"), list) else [],
+            "page_number": page_number if page_number and page_number > 0 else None,
+        }
+        normalize_judgment_question(normalized_item)
+        normalized.append(normalized_item)
     return {
         "questions": normalized,
         "mode": meta.get("mode", "text_chunks"),
@@ -1453,21 +1454,21 @@ def parse_docx(payload: ParseDocxReq):
         qtype = str(item.get("qtype", "short")).strip().lower()
         if qtype not in ("single", "fill", "short", "drawing"):
             qtype = "short"
-        normalized.append(
-            {
-                "qtype": qtype,
-                "subject": str(item.get("subject") or payload.default_subject).strip(),
-                "chapter": str(item.get("chapter") or "").strip(),
-                "difficulty": int(item.get("difficulty") or 2),
-                "prompt": str(item.get("prompt") or "").strip(),
-                "options": item.get("options") if isinstance(item.get("options"), list) else [],
-                "answer": str(item.get("answer") or "").strip(),
-                "analysis": str(item.get("analysis") or "").strip(),
-                "rubric": str(item.get("rubric") or "").strip(),
-                "image_path": str(item.get("image_path") or "").strip(),
-                "tags": item.get("tags") if isinstance(item.get("tags"), list) else [],
-            }
-        )
+        normalized_item = {
+            "qtype": qtype,
+            "subject": str(item.get("subject") or payload.default_subject).strip(),
+            "chapter": str(item.get("chapter") or "").strip(),
+            "difficulty": int(item.get("difficulty") or 2),
+            "prompt": str(item.get("prompt") or "").strip(),
+            "options": item.get("options") if isinstance(item.get("options"), list) else [],
+            "answer": str(item.get("answer") or "").strip(),
+            "analysis": str(item.get("analysis") or "").strip(),
+            "rubric": str(item.get("rubric") or "").strip(),
+            "image_path": str(item.get("image_path") or "").strip(),
+            "tags": item.get("tags") if isinstance(item.get("tags"), list) else [],
+        }
+        normalize_judgment_question(normalized_item)
+        normalized.append(normalized_item)
     return {
         "questions": normalized,
         "chunk_count": chunk_count,
@@ -1506,6 +1507,12 @@ def commit_import(payload: CommitImportReq):
             if qtype not in ("single", "fill", "short", "drawing"):
                 qtype = "short"
             options = item.get("options") if isinstance(item.get("options"), list) else []
+            answer = str(item.get("answer") or "").strip()
+            judgment_item = {"qtype": qtype, "options": options, "answer": answer}
+            normalize_judgment_question(judgment_item)
+            qtype = judgment_item["qtype"]
+            options = judgment_item.get("options") or []
+            answer = judgment_item.get("answer") or ""
             tags = item.get("tags") if isinstance(item.get("tags"), list) else []
             conn.execute(
                 """
@@ -1523,7 +1530,7 @@ def commit_import(payload: CommitImportReq):
                     max(1, min(5, int(item.get("difficulty") or 2))),
                     prompt,
                     json.dumps(options, ensure_ascii=False),
-                    str(item.get("answer") or "").strip(),
+                    answer,
                     str(item.get("answer_source") or "manual"),
                     str(item.get("analysis") or "").strip(),
                     str(item.get("rubric") or "").strip(),
