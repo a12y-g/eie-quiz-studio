@@ -1,0 +1,1377 @@
+import React, { useEffect, useRef, useState } from 'react'
+import {
+  AlertCircle,
+  ArchiveRestore,
+  CheckCircle2,
+  FileText,
+  FolderSearch,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Sparkles,
+  Trash2,
+  UploadCloud,
+} from 'lucide-react'
+import { api } from '../api'
+import {
+  QTYPE_LABEL,
+  SUBJECT_OPTIONS,
+  type Bank,
+  type DefaultFolderInfo,
+  type DraftImportQuestion,
+  type FolderScanEntry,
+  type FolderScanResult,
+  type ImportInspect,
+  type PdfTextParseResult,
+  type QuestionType,
+  type ScanCategory,
+} from '../types'
+
+interface Props {
+  banks: Bank[]
+  onImported: () => void
+  onNeedSettings?: () => void
+}
+
+interface ScanConfig {
+  selected: boolean
+  subject: string
+  startPage: number
+  endPage: number
+  parseMode: 'vision' | 'text'
+}
+
+const QUESTION_TYPES: QuestionType[] = ['single', 'fill', 'short', 'drawing']
+
+const CATEGORY_STYLE: Record<ScanCategory, string> = {
+  question_bank: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  notes: 'bg-amber-50 text-amber-800 border-amber-200',
+  answers: 'bg-sky-50 text-sky-700 border-sky-200',
+  unknown: 'bg-slate-100 text-slate-600 border-slate-200',
+}
+
+const CONFIDENCE_LABEL: Record<string, string> = {
+  high: '高置信',
+  medium: '中置信',
+  low: '低置信',
+}
+
+function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0 KB'
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`
+  return `${Math.max(1, Math.round(n / 1024))} KB`
+}
+
+function promptKey(prompt: string): string {
+  return (prompt || '').replace(/\s+/g, '').trim()
+}
+
+function defaultPageEnd(pageCount: number): number {
+  // Keep the default conservative for big books: 5 pages preview, while
+  // small exercise sheets are parsed in full.  The user can change it.
+  if (pageCount > 15) return 5
+  return Math.max(1, pageCount)
+}
+
+function defaultScanConfig(entry: FolderScanEntry, fallbackSubject: string): ScanConfig {
+  const parseMode: 'vision' | 'text' =
+    entry.ext === '.pdf' && entry.recommended_mode === 'text' ? 'text' : 'vision'
+  return {
+    selected: entry.category === 'question_bank',
+    subject: entry.suggested_subject || fallbackSubject,
+    startPage: 1,
+    endPage:
+      entry.ext === '.pdf'
+        ? parseMode === 'text' && entry.page_count <= 80
+          ? Math.max(1, entry.page_count)
+          : defaultPageEnd(entry.page_count)
+        : 1,
+    parseMode,
+  }
+}
+
+function textParseNote(res: PdfTextParseResult): string {
+  if (res.mode === 'exam_pairs') {
+    return `按试卷标题配对 ${res.set_count} 套，匹配答案 ${res.matched_sets} 套`
+  }
+  return res.chunk_count > 1 ? `按文本分块解析 ${res.chunk_count} 段` : '按文本解析'
+}
+
+function jsonQuestionToDraft(
+  q: any,
+  fallbackSubject: string,
+  sourceFile?: string,
+): DraftImportQuestion {
+  const rawType = String(q?.qtype || 'short')
+  const qtype = (QUESTION_TYPES.includes(rawType as QuestionType)
+    ? rawType
+    : 'short') as QuestionType
+  return {
+    qtype,
+    subject: q?.subject || fallbackSubject,
+    chapter: q?.chapter || '',
+    difficulty: q?.difficulty || 2,
+    prompt: q?.prompt || '',
+    options: Array.isArray(q?.options) ? q.options : [],
+    answer: q?.answer || '',
+    analysis: q?.analysis || '',
+    rubric: q?.rubric || '',
+    image_path: q?.image_path || '',
+    tags: Array.isArray(q?.tags) ? q.tags : [],
+    source_file: q?.source_file || sourceFile,
+  }
+}
+
+export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings }) => {
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const [defaultSubject, setDefaultSubject] = useState('电路')
+  const [targetBankId, setTargetBankId] = useState<string>('new')
+  const [newBankName, setNewBankName] = useState('')
+
+  const [inspectInfo, setInspectInfo] = useState<ImportInspect | null>(null)
+  const [startPage, setStartPage] = useState(1)
+  const [endPage, setEndPage] = useState(1)
+  const [restoreAttempts, setRestoreAttempts] = useState(true)
+  const [pdfParseMode, setPdfParseMode] = useState<'vision' | 'text'>('vision')
+
+  const [busy, setBusy] = useState(false)
+  const [progressText, setProgressText] = useState('')
+  const [drafts, setDrafts] = useState<DraftImportQuestion[]>([])
+  const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
+  const [skipDuplicates, setSkipDuplicates] = useState(true)
+
+  // Smart local folder scanning (zero token)
+  const [defaultFolder, setDefaultFolder] = useState<DefaultFolderInfo | null>(null)
+  const [folderPath, setFolderPath] = useState('')
+  const [scanning, setScanning] = useState(false)
+  const [scanResult, setScanResult] = useState<FolderScanResult | null>(null)
+  const [scanConfigs, setScanConfigs] = useState<Record<string, ScanConfig>>({})
+  const autoScannedRef = useRef(false)
+
+  const appendDrafts = (incoming: DraftImportQuestion[]) => {
+    if (!incoming.length) return
+    setDrafts((prev) => {
+      const seen = new Set(prev.map((d) => promptKey(d.prompt)).filter(Boolean))
+      const next = [...prev]
+      for (const q of incoming) {
+        const key = promptKey(q.prompt)
+        if (!key || seen.has(key)) continue
+        seen.add(key)
+        next.push(q)
+      }
+      return next
+    })
+  }
+
+  const runFolderScan = async (pathOverride?: string, isAuto = false) => {
+    const path = (pathOverride ?? folderPath).trim()
+    if (!path) {
+      setMsg({ type: 'err', text: '请先填写题库文件夹的本地路径。' })
+      return
+    }
+    setScanning(true)
+    setMsg(null)
+    setProgressText(
+      isAuto
+        ? '正在本地扫描默认题库文件夹并识别题库（不消耗 Token）...'
+        : '正在本地扫描并识别题库文件（不消耗 Token）...',
+    )
+    try {
+      const res = await api.scanFolder({ path, recursive: true })
+      setScanResult(res)
+      setFolderPath(res.root)
+      const configs: Record<string, ScanConfig> = {}
+      for (const e of res.entries) {
+        configs[e.path] = defaultScanConfig(e, defaultSubject)
+      }
+      setScanConfigs(configs)
+
+      if (res.entries.length === 0) {
+        setMsg({
+          type: 'err',
+          text: '该文件夹里没有找到可导入的 PDF / Word / JSON 文件。',
+        })
+      } else {
+        setMsg({
+          type: 'ok',
+          text:
+            `本地识别完成：${res.summary.question_bank} 个题库、` +
+            `${res.summary.notes} 个笔记/知识点、${res.summary.answers} 个答案/解析` +
+            (res.summary.unknown ? `、${res.summary.unknown} 个待确认` : '') +
+            '。只预选题库文件，识别过程未调用 AI、未消耗 Token。',
+        })
+      }
+    } catch (e: any) {
+      setScanResult(null)
+      setScanConfigs({})
+      setMsg({ type: 'err', text: e.message || '扫描文件夹失败' })
+    } finally {
+      setScanning(false)
+      setProgressText('')
+    }
+  }
+
+  useEffect(() => {
+    let alive = true
+    api
+      .getDefaultFolder()
+      .then((info) => {
+        if (!alive) return
+        setDefaultFolder(info)
+        setFolderPath((prev) => prev || info.path)
+        if (info.exists && !autoScannedRef.current) {
+          autoScannedRef.current = true
+          void runFolderScan(info.path, true)
+        }
+      })
+      .catch(() => {
+        // 保持手动输入路径可用；没有默认文件夹不阻塞 UI。
+      })
+    return () => {
+      alive = false
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const patchScanConfig = (entry: FolderScanEntry, patch: Partial<ScanConfig>) => {
+    setScanConfigs((prev) => {
+      const base = prev[entry.path] || defaultScanConfig(entry, defaultSubject)
+      return { ...prev, [entry.path]: { ...base, ...patch } }
+    })
+  }
+
+  const setAllSelections = (onlyQuestionBanks: boolean) => {
+    if (!scanResult) return
+    setScanConfigs((prev) => {
+      const next: Record<string, ScanConfig> = { ...prev }
+      for (const e of scanResult.entries) {
+        const base = next[e.path] || defaultScanConfig(e, defaultSubject)
+        next[e.path] = {
+          ...base,
+          selected: onlyQuestionBanks ? e.category === 'question_bank' : false,
+        }
+      }
+      return next
+    })
+  }
+
+  const selectedEntries = scanResult
+    ? scanResult.entries.filter((e) => scanConfigs[e.path]?.selected)
+    : []
+
+  const selectedPdfPages = selectedEntries.reduce((total, e) => {
+    if (e.ext !== '.pdf') return total
+    const cfg = scanConfigs[e.path]
+    if (!cfg) return total
+    const maxPage = Math.max(1, e.page_count)
+    const start = Math.max(1, Math.min(cfg.startPage, maxPage))
+    const end = Math.max(start, Math.min(cfg.endPage, maxPage))
+    return total + (end - start + 1)
+  }, 0)
+
+  const handleFilePick = async (file: File) => {
+    if (busy || scanning) return
+    setBusy(true)
+    setMsg(null)
+    setInspectInfo(null)
+    setProgressText(`正在检查文件「${file.name}」...`)
+    try {
+      const info = await api.inspectImport(file)
+      setInspectInfo(info)
+      setStartPage(1)
+      const textPreferred =
+        info.mode === 'pdf_vision' &&
+        info.text_fast_available &&
+        info.recommended_mode === 'text'
+      setPdfParseMode(textPreferred ? 'text' : 'vision')
+      setEndPage(
+        textPreferred && info.page_count <= 80
+          ? Math.max(1, info.page_count)
+          : Math.min(info.page_count, 5),
+      )
+      if (!newBankName) {
+        setNewBankName(file.name.replace(/\.[^.]+$/, ''))
+      }
+      if (info.mode === 'json_direct' && info.questions) {
+        appendDrafts(
+          info.questions.map((q) =>
+            jsonQuestionToDraft(q, defaultSubject, info.original_name),
+          ),
+        )
+        setMsg({
+          type: 'ok',
+          text: `已从 JSON 读取 ${info.questions.length} 道题目并追加到待入库列表，请核对后入库。`,
+        })
+      } else if (info.mode === 'zip_backup') {
+        setMsg({
+          type: 'ok',
+          text:
+            `检测到完整备份：${info.bank_count ?? 0} 个题库、` +
+            `${info.question_count ?? 0} 道题目、${info.attempt_count ?? 0} 条作答。` +
+            '恢复不会消耗 API Token。',
+        })
+      }
+    } catch (e: any) {
+      setMsg({ type: 'err', text: e.message || '文件上传检查失败' })
+    } finally {
+      setBusy(false)
+      setProgressText('')
+    }
+  }
+
+  const handleRunParse = async () => {
+    if (!inspectInfo) return
+    if (inspectInfo.mode !== 'pdf_vision' && inspectInfo.mode !== 'docx_text') return
+    if (busy) return
+    if (inspectInfo.mode === 'pdf_vision') {
+      const s = Math.max(1, Math.min(startPage, inspectInfo.page_count))
+      const e = Math.max(s, Math.min(endPage, inspectInfo.page_count))
+      if (
+        e - s + 1 > 30 &&
+        !window.confirm(
+          `将解析 ${e - s + 1} 页 PDF（${pdfParseMode === 'text' ? '快速文本' : '视觉'}模式），会调用 AI 并消耗 Token。\n\n确定继续吗？`,
+        )
+      ) {
+        return
+      }
+    }
+    setBusy(true)
+    setMsg(null)
+    const collected: DraftImportQuestion[] = []
+    try {
+      if (
+        inspectInfo.mode === 'pdf_vision' &&
+        pdfParseMode === 'text' &&
+        inspectInfo.text_fast_available
+      ) {
+        const s = Math.max(1, Math.min(startPage, inspectInfo.page_count))
+        const e = Math.max(s, Math.min(endPage, inspectInfo.page_count))
+        setProgressText(
+          `正在快速文本解析第 ${s} - ${e} 页（不渲染图片、不识别配图，速度更快、消耗更低）...`,
+        )
+        const res = await api.parsePdfText({
+          file_token: inspectInfo.file_token,
+          start_page: s,
+          end_page: e,
+          default_subject: defaultSubject,
+        })
+        const withSource = res.questions.map((q) => ({
+          ...q,
+          source_file: inspectInfo.original_name,
+        }))
+        appendDrafts(withSource)
+        setMsg({
+          type: 'ok',
+          text:
+            `快速文本解析完成！${textParseNote(res)}，提取 ${res.questions.length} 道题目` +
+            '并追加到待入库列表，请核对后入库。',
+        })
+      } else if (inspectInfo.mode === 'pdf_vision') {
+        const s = Math.max(1, Math.min(startPage, inspectInfo.page_count))
+        const e = Math.max(s, Math.min(endPage, inspectInfo.page_count))
+        for (let p = s; p <= e; p++) {
+          setProgressText(`正在用阿里云百炼视觉模型识别第 ${p} / ${e} 页并裁剪电路图...`)
+          const res = await api.parsePdfPage({
+            file_token: inspectInfo.file_token,
+            page_number: p,
+            default_subject: defaultSubject,
+          })
+          const withSource = res.questions.map((q) => ({
+            ...q,
+            source_file: inspectInfo.original_name,
+          }))
+          collected.push(...withSource)
+          appendDrafts(withSource)
+        }
+        setMsg({
+          type: 'ok',
+          text: `解析完成！共提取 ${collected.length} 道题目并追加到待入库列表（重复题干已自动合并），请核对后入库。`,
+        })
+      } else {
+        setProgressText('正在解析 Word 文档文本与内嵌图片...')
+        const res = await api.parseDocx({
+          file_token: inspectInfo.file_token,
+          default_subject: defaultSubject,
+        })
+        const withSource = res.questions.map((q) => ({
+          ...q,
+          source_file: inspectInfo.original_name,
+        }))
+        appendDrafts(withSource)
+        const chunkNote =
+          res.chunk_count && res.chunk_count > 1
+            ? `（长文档分 ${res.chunk_count} 段解析）`
+            : ''
+        setMsg({
+          type: 'ok',
+          text: `解析完成！共提取 ${res.questions.length} 道题目并追加到待入库列表${chunkNote}，请核对后入库。`,
+        })
+      }
+    } catch (e: any) {
+      const m = String(e.message || e)
+      setMsg({ type: 'err', text: m })
+      if (m.includes('API Key')) onNeedSettings?.()
+    } finally {
+      setBusy(false)
+      setProgressText('')
+    }
+  }
+
+  const handleParseFolder = async () => {
+    if (!scanResult) return
+    if (busy || scanning) return
+    const selected = scanResult.entries.filter(
+      (e) => scanConfigs[e.path]?.selected,
+    )
+    if (selected.length === 0) {
+      setMsg({ type: 'err', text: '请先勾选至少一个要解析的文件。' })
+      return
+    }
+    if (
+      selectedPdfPages > 30 &&
+      !window.confirm(
+        `当前选中文件预计要解析 ${selectedPdfPages} 个 PDF 页面，会调用 AI 模型并消耗 Token。\n\n确定继续吗？`,
+      )
+    ) {
+      return
+    }
+
+    setBusy(true)
+    setMsg(null)
+    let total = 0
+    const parseNotes: string[] = []
+    try {
+      for (let fi = 0; fi < selected.length; fi++) {
+        const entry = selected[fi]
+        const cfg = scanConfigs[entry.path]
+        if (!cfg) continue
+        setProgressText(`正在准备「${entry.name}」（${fi + 1}/${selected.length}）...`)
+        const info = await api.registerLocalFile(entry.path)
+        if (info.mode === 'pdf_vision') {
+          const maxPage = Math.max(1, info.page_count)
+          const s = Math.max(1, Math.min(cfg.startPage, maxPage))
+          const e = Math.max(s, Math.min(cfg.endPage, maxPage))
+          if (cfg.parseMode === 'text' && info.text_fast_available) {
+            setProgressText(
+              `正在快速文本解析「${entry.name}」（第 ${s}-${e} 页，不识别配图）...`,
+            )
+            const res = await api.parsePdfText({
+              file_token: info.file_token,
+              start_page: s,
+              end_page: e,
+              default_subject: cfg.subject,
+            })
+            const withSource = res.questions.map((q) => ({
+              ...q,
+              source_file: entry.name,
+            }))
+            total += withSource.length
+            appendDrafts(withSource)
+            parseNotes.push(`「${entry.name}」${textParseNote(res)}`)
+          } else {
+            for (let p = s; p <= e; p++) {
+              setProgressText(
+                `正在识别「${entry.name}」第 ${p} / ${e} 页（文件 ${fi + 1}/${selected.length}）`,
+              )
+              const res = await api.parsePdfPage({
+                file_token: info.file_token,
+                page_number: p,
+                default_subject: cfg.subject,
+              })
+              const withSource = res.questions.map((q) => ({
+                ...q,
+                source_file: entry.name,
+              }))
+              total += withSource.length
+              appendDrafts(withSource)
+            }
+          }
+        } else if (info.mode === 'docx_text') {
+          setProgressText(`正在解析 Word「${entry.name}」（${fi + 1}/${selected.length}）...`)
+          const res = await api.parseDocx({
+            file_token: info.file_token,
+            default_subject: cfg.subject,
+          })
+          const withSource = res.questions.map((q) => ({
+            ...q,
+            source_file: entry.name,
+          }))
+          total += withSource.length
+          appendDrafts(withSource)
+        } else if (info.mode === 'json_direct') {
+          const withSource = (info.questions || []).map((q) =>
+            jsonQuestionToDraft(q, cfg.subject, entry.name),
+          )
+          total += withSource.length
+          appendDrafts(withSource)
+        } else {
+          throw new Error(`「${entry.name}」的格式暂不支持文件夹解析`)
+        }
+      }
+      setMsg({
+        type: 'ok',
+        text:
+          `已解析 ${selected.length} 个文件，提取 ${total} 道题目并追加到待入库列表` +
+          (parseNotes.length ? `（${parseNotes.join('；')}）` : '') +
+          '（重复题干已自动合并），请核对后入库。',
+      })
+    } catch (e: any) {
+      const m = String(e.message || e)
+      setMsg({ type: 'err', text: m })
+      if (m.includes('API Key')) onNeedSettings?.()
+    } finally {
+      setBusy(false)
+      setProgressText('')
+    }
+  }
+
+  const handleCommit = async () => {
+    if (drafts.length === 0) return
+    if (busy) return
+    setBusy(true)
+    setMsg(null)
+    try {
+      let bankIdNum = Number(targetBankId)
+      let createdNewBank = false
+      if (targetBankId === 'new' || !banks.length) {
+        const subjects = Array.from(
+          new Set(drafts.map((d) => d.subject).filter(Boolean)),
+        )
+        const fallbackName =
+          subjects.length === 1 ? `${subjects[0]}题库` : '智能导入题库'
+        const name = newBankName.trim() || fallbackName || `${defaultSubject}题库`
+        const bankSubject =
+          subjects.length === 1 ? subjects[0] : defaultSubject
+        const created = await api.createBank({ name, subject: bankSubject })
+        bankIdNum = created.id
+        createdNewBank = true
+      }
+      const res = await api.commitImport({
+        bank_id: bankIdNum,
+        source_file: inspectInfo?.original_name || '智能文件夹/手动导入',
+        skip_duplicates: skipDuplicates,
+        questions: drafts,
+      })
+      const skipped = res.skipped_duplicates || 0
+      let text =
+        res.inserted > 0
+          ? `成功入库 ${res.inserted} 道题目`
+          : '没有新题目入库'
+      if (skipped > 0) text += `，跳过 ${skipped} 道重复题`
+      text += '！现在就可以去「刷题」页面练习。'
+      setMsg({ type: 'ok', text })
+      setDrafts([])
+      setInspectInfo(null)
+      if (createdNewBank) setTargetBankId(String(bankIdNum))
+      onImported()
+    } catch (e: any) {
+      setMsg({ type: 'err', text: e.message || '入库失败' })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleRestoreZip = async () => {
+    if (!inspectInfo || inspectInfo.mode !== 'zip_backup') return
+    if (
+      !window.confirm(
+        `将把备份追加恢复到当前数据库（不会删除现有内容）：\n` +
+          `题库 ${inspectInfo.bank_count ?? 0} 个、题目 ${inspectInfo.question_count ?? 0} 道` +
+          (restoreAttempts
+            ? `、作答 ${inspectInfo.attempt_count ?? 0} 条`
+            : '') +
+          '。\n\n继续吗？',
+      )
+    ) {
+      return
+    }
+    setBusy(true)
+    setMsg(null)
+    setProgressText('正在恢复完整备份...')
+    try {
+      const res = await api.restoreZip(inspectInfo.file_token, restoreAttempts)
+      setMsg({
+        type: 'ok',
+        text:
+          `恢复完成：新增题库 ${res.inserted_banks} 个、题目 ${res.inserted_questions} 道、` +
+          `作答 ${res.inserted_attempts} 条，媒体文件 ${res.media_restored} 个。`,
+      })
+      setInspectInfo(null)
+      onImported()
+    } catch (e: any) {
+      setMsg({ type: 'err', text: e.message || '恢复备份失败' })
+    } finally {
+      setBusy(false)
+      setProgressText('')
+    }
+  }
+
+  const updateDraft = (idx: number, patch: Partial<DraftImportQuestion>) => {
+    setDrafts((prev) => prev.map((d, i) => (i === idx ? { ...d, ...patch } : d)))
+  }
+
+  const removeDraft = (idx: number) => {
+    setDrafts((prev) => prev.filter((_, i) => i !== idx))
+  }
+
+  const draftSubjects = Array.from(new Set(drafts.map((d) => d.subject).filter(Boolean)))
+
+  return (
+    <div className="max-w-5xl mx-auto space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold tracking-tight text-slate-900">导入题库（PDF / Word / JSON / ZIP）</h1>
+        <p className="mt-1 text-sm text-slate-500">
+          先让工具在本地自动认出哪些是题库（不消耗 Token），再只把选中的题库交给 AI 切题；笔记、答案书默认不发送。
+        </p>
+      </div>
+
+      {/* Smart folder scan (local, zero token) */}
+      <div className="rounded-2xl border border-blue-200 bg-gradient-to-br from-blue-50/70 via-white to-white p-6 shadow-sm space-y-4">
+        <div className="flex items-start gap-3">
+          <FolderSearch className="w-6 h-6 text-blue-600 shrink-0 mt-0.5" />
+          <div>
+            <div className="text-sm font-semibold text-slate-900">
+              智能识别题库文件夹（零 Token）
+            </div>
+            <p className="mt-1 text-xs leading-relaxed text-slate-500">
+              扫描本地文件夹，根据文件名和正文特征自动区分「题库 / 笔记知识点 / 答案解析」。
+              识别完全在本地完成，不调用 AI；只有你勾选的文件才会进入下一步的模型解析。
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          <input
+            type="text"
+            value={folderPath}
+            onChange={(e) => setFolderPath(e.target.value)}
+            placeholder={'例如 D:\\题库'}
+            className="flex-1 min-w-[260px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
+          />
+          <button
+            type="button"
+            onClick={() => runFolderScan()}
+            disabled={scanning || busy}
+            className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium disabled:opacity-60 flex items-center gap-2"
+          >
+            {scanning ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <RefreshCw className="w-4 h-4" />
+            )}
+            {scanning ? '正在识别...' : '扫描并识别'}
+          </button>
+        </div>
+
+        {defaultFolder && (
+          <div className="text-[11px] text-slate-500">
+            {defaultFolder.exists ? (
+              <>
+                默认题库文件夹：{' '}
+                <code className="px-1 py-0.5 rounded bg-slate-100 font-mono">
+                  {defaultFolder.default_path}
+                </code>{' '}
+                （位于工具同级目录，已自动扫描）
+              </>
+            ) : (
+              <>未找到工具同级目录下的「题库」文件夹，可手动填写路径后扫描。</>
+            )}
+          </div>
+        )}
+
+        {scanResult && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">
+                题库 {scanResult.summary.question_bank}
+              </span>
+              <span className="px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-medium">
+                笔记/知识点 {scanResult.summary.notes}
+              </span>
+              <span className="px-2.5 py-1 rounded-full bg-sky-50 text-sky-700 border border-sky-200 font-medium">
+                答案/解析 {scanResult.summary.answers}
+              </span>
+              {scanResult.summary.unknown > 0 && (
+                <span className="px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 border border-slate-200 font-medium">
+                  待确认 {scanResult.summary.unknown}
+                </span>
+              )}
+              <span className="text-slate-400">
+                共 {scanResult.summary.total} 个可导入文件
+              </span>
+            </div>
+
+            {scanResult.entries.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-center text-sm text-slate-500">
+                这个文件夹里没有找到可导入的 PDF / Word / JSON 文件。
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {scanResult.entries.map((entry) => {
+                  const cfg =
+                    scanConfigs[entry.path] || defaultScanConfig(entry, defaultSubject)
+                  return (
+                    <div
+                      key={entry.path}
+                      className={`rounded-xl border p-3 transition ${
+                        cfg.selected
+                          ? 'border-blue-200 bg-white'
+                          : 'border-slate-200 bg-slate-50/70'
+                      }`}
+                    >
+                      <div className="flex items-start gap-3">
+                        <input
+                          type="checkbox"
+                          checked={cfg.selected}
+                          onChange={(e) =>
+                            patchScanConfig(entry, { selected: e.target.checked })
+                          }
+                          className="mt-1 accent-blue-600"
+                          title="勾选后才会送入 AI 解析"
+                        />
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-medium text-slate-800 break-all">
+                              {entry.name}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${CATEGORY_STYLE[entry.category]}`}
+                            >
+                              {entry.category_label}
+                            </span>
+                            <span className="text-[11px] text-slate-400">
+                              {CONFIDENCE_LABEL[entry.confidence] || entry.confidence}
+                            </span>
+                            {entry.is_scanned && (
+                              <span className="px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200 text-[10px]">
+                                扫描版
+                              </span>
+                            )}
+                            {entry.ext === '.pdf' && entry.text_fast_available && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px]">
+                                可快速文本
+                              </span>
+                            )}
+                            {entry.ext === '.pdf' && (
+                              <span className="text-[11px] text-slate-400">
+                                {entry.page_count} 页
+                              </span>
+                            )}
+                            <span className="text-[11px] text-slate-400">
+                              {formatBytes(entry.size)}
+                            </span>
+                          </div>
+                          {entry.dir && (
+                            <div className="text-[11px] text-slate-400 break-all">
+                              {entry.dir} / {entry.rel_path.split('/').pop()}
+                            </div>
+                          )}
+                          <div className="text-xs leading-relaxed text-slate-500">
+                            {entry.reason}
+                          </div>
+
+                          {cfg.selected && (
+                            <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-600">
+                              <label className="inline-flex items-center gap-1.5">
+                                学科
+                                <select
+                                  value={cfg.subject}
+                                  onChange={(e) =>
+                                    patchScanConfig(entry, { subject: e.target.value })
+                                  }
+                                  className="px-2 py-1 rounded-lg border border-slate-300 bg-white text-xs"
+                                >
+                                  {Array.from(new Set([...SUBJECT_OPTIONS, cfg.subject])).map(
+                                    (s) => (
+                                      <option key={s} value={s}>
+                                        {s}
+                                      </option>
+                                    ),
+                                  )}
+                                </select>
+                              </label>
+                              {entry.ext === '.pdf' && (
+                                <div className="inline-flex flex-wrap items-center gap-1.5">
+                                  页码
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={Math.max(1, entry.page_count)}
+                                    value={cfg.startPage}
+                                    onChange={(e) =>
+                                      patchScanConfig(entry, {
+                                        startPage: Math.max(
+                                          1,
+                                          Math.min(
+                                            Math.max(1, entry.page_count),
+                                            Number(e.target.value) || 1,
+                                          ),
+                                        ),
+                                      })
+                                    }
+                                    className="w-16 px-2 py-1 rounded-lg border border-slate-300 bg-white text-center text-xs"
+                                  />
+                                  <span className="text-slate-400">至</span>
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={Math.max(1, entry.page_count)}
+                                    value={cfg.endPage}
+                                    onChange={(e) =>
+                                      patchScanConfig(entry, {
+                                        endPage: Math.max(
+                                          1,
+                                          Math.min(
+                                            Math.max(1, entry.page_count),
+                                            Number(e.target.value) || 1,
+                                          ),
+                                        ),
+                                      })
+                                    }
+                                    className="w-16 px-2 py-1 rounded-lg border border-slate-300 bg-white text-center text-xs"
+                                  />
+                                  <span className="text-slate-400">
+                                    / {Math.max(1, entry.page_count)} 页
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      patchScanConfig(entry, {
+                                        endPage: Math.max(1, entry.page_count),
+                                      })
+                                    }
+                                    className="text-blue-600 hover:underline"
+                                  >
+                                    全部页
+                                  </button>
+                                </div>
+                              )}
+                              {entry.ext === '.pdf' && (
+                                <label className="inline-flex items-center gap-1.5">
+                                  解析方式
+                                  <select
+                                    value={cfg.parseMode}
+                                    disabled={!entry.text_fast_available}
+                                    onChange={(e) =>
+                                      patchScanConfig(entry, {
+                                        parseMode: e.target.value as 'vision' | 'text',
+                                      })
+                                    }
+                                    className="px-2 py-1 rounded-lg border border-slate-300 bg-white text-xs disabled:opacity-60"
+                                  >
+                                    <option value="vision">视觉（公式/配图更准）</option>
+                                    <option value="text">快速文本（省 Token）</option>
+                                  </select>
+                                </label>
+                              )}
+                              {entry.ext === '.pdf' && cfg.parseMode === 'text' && (
+                                <span className="text-[11px] text-slate-400">
+                                  不识别配图；题干和答案分页时请把答案页选进范围
+                                </span>
+                              )}
+                              {entry.ext !== '.pdf' && (
+                                <span className="text-[11px] text-slate-400">
+                                  Word / JSON 将整体解析（长 Word 自动分块）
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+
+            {scanResult.entries.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/70 pt-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAllSelections(true)}
+                    className="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600"
+                  >
+                    只选题库
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAllSelections(false)}
+                    className="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600"
+                  >
+                    清空选择
+                  </button>
+                  <span className="text-[11px] text-slate-500">
+                    已选 {selectedEntries.length} 个文件
+                    {selectedPdfPages > 0 ? `，PDF 共 ${selectedPdfPages} 页` : ''}
+                  </span>
+                  {selectedPdfPages > 30 && (
+                    <span className="text-[11px] text-amber-600">
+                      页数较多，将消耗较多 Token，请确认
+                    </span>
+                  )}
+                  {scanResult.skipped_files > 0 && (
+                    <span className="text-[11px] text-amber-600">
+                      文件夹文件过多，仅扫描前 {scanResult.max_files} 个，跳过{' '}
+                      {scanResult.skipped_files} 个
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleParseFolder}
+                  disabled={busy || scanning || selectedEntries.length === 0}
+                  className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium disabled:opacity-50 flex items-center gap-2"
+                >
+                  {busy ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-4 h-4" />
+                  )}
+                  解析选中文件（{selectedEntries.length}）
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Upload Box */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-5">
+        <div
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => {
+            e.preventDefault()
+            const f = e.dataTransfer.files?.[0]
+            if (f && !busy && !scanning) handleFilePick(f)
+          }}
+          onClick={() => {
+            if (!busy && !scanning) fileInputRef.current?.click()
+          }}
+          className="cursor-pointer rounded-2xl border-2 border-dashed border-slate-300 hover:border-blue-400 hover:bg-blue-50/30 transition p-8 text-center"
+        >
+          <UploadCloud className="w-10 h-10 text-blue-500 mx-auto mb-3" />
+          <div className="text-sm font-semibold text-slate-800">
+            点击选择或拖拽上传单个文件
+          </div>
+          <div className="mt-1 text-xs text-slate-500">
+            支持 <code className="px-1 bg-slate-100 rounded">.pdf</code>（推荐）、<code className="px-1 bg-slate-100 rounded">.docx</code>、<code className="px-1 bg-slate-100 rounded">.doc</code>、<code className="px-1 bg-slate-100 rounded">.json</code>、<code className="px-1 bg-slate-100 rounded">.zip</code>（完整备份）
+          </div>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".pdf,.doc,.docx,.json,.zip"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0]
+              if (f) handleFilePick(f)
+              e.target.value = ''
+            }}
+          />
+        </div>
+
+        {/* Inspect Result & Controls */}
+        {inspectInfo && (
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex items-start gap-2.5">
+                <FileText className="w-5 h-5 text-blue-600 shrink-0 mt-0.5" />
+                <div>
+                  <div className="text-sm font-semibold text-slate-900">
+                    {inspectInfo.original_name}
+                    <span className="ml-2 text-xs font-normal text-slate-500">
+                      {inspectInfo.mode === 'zip_backup'
+                        ? `题库 ${inspectInfo.bank_count ?? 0} 个 · 题目 ${inspectInfo.question_count ?? 0} 道 · 作答 ${inspectInfo.attempt_count ?? 0} 条`
+                        : `共 ${inspectInfo.page_count} 页`}
+                    </span>
+                  </div>
+                  <div className="text-xs text-slate-600 mt-0.5">{inspectInfo.note}</div>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              {inspectInfo.mode !== 'zip_backup' && (
+                <div className="flex items-center gap-2 text-sm">
+                  <span className="text-slate-600">默认学科：</span>
+                  <select
+                    value={defaultSubject}
+                    onChange={(e) => setDefaultSubject(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-sm"
+                  >
+                    {SUBJECT_OPTIONS.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {inspectInfo.mode === 'pdf_vision' && (
+                <div className="flex items-center gap-2 text-sm">
+                  <span className="text-slate-600">解析方式：</span>
+                  <select
+                    value={pdfParseMode}
+                    onChange={(e) =>
+                      setPdfParseMode(e.target.value as 'vision' | 'text')
+                    }
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-sm"
+                  >
+                    <option value="vision">视觉解析（公式/配图更准）</option>
+                    <option value="text" disabled={!inspectInfo.text_fast_available}>
+                      快速文本（纯文字，省 Token）
+                    </option>
+                  </select>
+                </div>
+              )}
+
+              {inspectInfo.mode === 'pdf_vision' && (
+                <div className="flex items-center gap-2 text-sm">
+                  <span className="text-slate-600">解析页码：</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={inspectInfo.page_count}
+                    value={startPage}
+                    onChange={(e) => setStartPage(Number(e.target.value))}
+                    className="w-16 px-2 py-1 rounded-lg border border-slate-300 bg-white text-center"
+                  />
+                  <span className="text-slate-400">至</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={inspectInfo.page_count}
+                    value={endPage}
+                    onChange={(e) => setEndPage(Number(e.target.value))}
+                    className="w-16 px-2 py-1 rounded-lg border border-slate-300 bg-white text-center"
+                  />
+                  <span className="text-xs text-slate-400">
+                    {pdfParseMode === 'text'
+                      ? `（共 ${inspectInfo.page_count} 页；题干和答案分页时请把答案页也选进范围）`
+                      : `（共 ${inspectInfo.page_count} 页，建议一次 3~5 页以方便校对）`}
+                  </span>
+                </div>
+              )}
+
+              {(inspectInfo.mode === 'pdf_vision' || inspectInfo.mode === 'docx_text') && (
+                <button
+                  type="button"
+                  onClick={handleRunParse}
+                  disabled={busy}
+                  className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium disabled:opacity-60 flex items-center gap-2"
+                >
+                  {busy && <Loader2 className="w-4 h-4 animate-spin" />}
+                  {inspectInfo.mode === 'pdf_vision' && pdfParseMode === 'text'
+                    ? '开始快速文本解析'
+                    : '开始 AI 识别提取'}
+                </button>
+              )}
+
+              {inspectInfo.mode === 'zip_backup' && (
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="inline-flex items-center gap-1.5 text-sm text-slate-600">
+                    <input
+                      type="checkbox"
+                      checked={restoreAttempts}
+                      onChange={(e) => setRestoreAttempts(e.target.checked)}
+                      className="accent-blue-600"
+                    />
+                    同时恢复作答记录
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleRestoreZip}
+                    disabled={busy}
+                    className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium disabled:opacity-60 flex items-center gap-2"
+                  >
+                    {busy ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <ArchiveRestore className="w-4 h-4" />
+                    )}
+                    恢复这个备份
+                  </button>
+                </div>
+              )}
+            </div>
+            {inspectInfo.mode === 'pdf_vision' && pdfParseMode === 'text' && (
+              <div className="text-xs leading-relaxed text-slate-500">
+                快速文本模式不渲染图片、不识别配图；如果题干和答案在不同页，请把题目页和答案页一起选进范围。
+                文本模式会自动尝试按试卷标题配对，或在同一文本段内匹配答案/解析。
+              </div>
+            )}
+          </div>
+        )}
+
+        {progressText && (
+          <div className="rounded-xl bg-blue-50 border border-blue-200 px-4 py-3 text-sm text-blue-800 flex items-center gap-2.5">
+            <Loader2 className="w-4 h-4 animate-spin" />
+            <span>{progressText}</span>
+          </div>
+        )}
+
+        {msg && (
+          <div
+            className={`rounded-xl border px-4 py-3 text-sm flex items-start gap-2 ${
+              msg.type === 'ok'
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                : 'border-red-200 bg-red-50 text-red-700'
+            }`}
+          >
+            {msg.type === 'ok' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+            ) : (
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            )}
+            <span className="break-words">{msg.text}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Review & Edit Drafts */}
+      {drafts.length > 0 && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div className="flex flex-wrap items-center gap-3 text-sm">
+              <span className="font-semibold text-slate-900">
+                待入库题目 ({drafts.length} 道)
+              </span>
+              <span className="text-slate-400">保存到：</span>
+              <select
+                value={targetBankId}
+                onChange={(e) => setTargetBankId(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-slate-50 text-sm"
+              >
+                <option value="new">+ 新建题库</option>
+                {banks.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+              {(targetBankId === 'new' || !banks.length) && (
+                <input
+                  type="text"
+                  value={newBankName}
+                  onChange={(e) => setNewBankName(e.target.value)}
+                  placeholder="留空则按学科自动命名，如：电路期末复习"
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 text-sm w-56"
+                />
+              )}
+              <label
+                className="inline-flex items-center gap-1.5 text-xs text-slate-500 select-none"
+                title="按题干指纹跳过目标题库中已经存在的题目"
+              >
+                <input
+                  type="checkbox"
+                  checked={skipDuplicates}
+                  onChange={(e) => setSkipDuplicates(e.target.checked)}
+                  className="accent-blue-600"
+                />
+                跳过重复题
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  setDrafts((prev) => [
+                    ...prev,
+                    {
+                      qtype: 'short',
+                      subject: defaultSubject,
+                      chapter: '',
+                      difficulty: 2,
+                      prompt: '',
+                      options: [],
+                      answer: '',
+                      analysis: '',
+                      rubric: '',
+                      image_path: '',
+                      tags: [],
+                    },
+                  ])
+                }
+                className="px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-medium flex items-center gap-1"
+              >
+                <Plus className="w-3.5 h-3.5" /> 补录一题
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (window.confirm(`确定清空这 ${drafts.length} 道待入库题目吗？`)) {
+                    setDrafts([])
+                  }
+                }}
+                disabled={busy}
+                className="px-3 py-2 rounded-xl border border-slate-200 hover:bg-red-50 hover:text-red-600 text-xs font-medium flex items-center gap-1 disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> 清空草稿
+              </button>
+              <button
+                type="button"
+                onClick={handleCommit}
+                disabled={busy}
+                className="px-5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium disabled:opacity-60 flex items-center gap-2"
+              >
+                {busy && <Loader2 className="w-4 h-4 animate-spin" />}
+                确认全部入库
+              </button>
+            </div>
+          </div>
+
+          {draftSubjects.length > 1 && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-800">
+              当前待入库题目包含 {draftSubjects.length} 个学科（{draftSubjects.join('、')}）。
+              目标题库只有一个，建议一次只入库同一学科的题目，或分别建立题库。
+            </div>
+          )}
+
+          {drafts.map((d, idx) => (
+            <div key={idx} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-bold text-slate-400">#{idx + 1}</span>
+                  {d.page_number && (
+                    <span className="text-[11px] px-2 py-0.5 rounded bg-slate-100 text-slate-600">
+                      第 {d.page_number} 页
+                    </span>
+                  )}
+                  {d.source_file && (
+                    <span className="text-[11px] px-2 py-0.5 rounded bg-slate-50 text-slate-500 border border-slate-200 max-w-[260px] truncate" title={d.source_file}>
+                      来源：{d.source_file}
+                    </span>
+                  )}
+                  <select
+                    value={d.qtype}
+                    onChange={(e) => updateDraft(idx, { qtype: e.target.value as QuestionType })}
+                    className="text-xs px-2 py-1 rounded-lg border border-slate-200 bg-slate-50"
+                  >
+                    {(Object.keys(QTYPE_LABEL) as QuestionType[]).map((qt) => (
+                      <option key={qt} value={qt}>
+                        {QTYPE_LABEL[qt]}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={d.subject}
+                    onChange={(e) => updateDraft(idx, { subject: e.target.value })}
+                    className="text-xs px-2 py-1 rounded-lg border border-slate-200 bg-slate-50"
+                  >
+                    {Array.from(new Set([...SUBJECT_OPTIONS, d.subject])).map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => removeDraft(idx)}
+                  className="text-xs text-red-500 hover:bg-red-50 px-2 py-1 rounded-lg flex items-center gap-1"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> 移除
+                </button>
+              </div>
+
+              {d.image_path && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-2 flex items-center gap-3">
+                  <img src={d.image_path} alt="裁剪配图" className="max-h-32 object-contain rounded" />
+                  <button
+                    type="button"
+                    onClick={() => updateDraft(idx, { image_path: '' })}
+                    className="text-xs text-slate-500 hover:text-red-600"
+                  >
+                    去掉配图
+                  </button>
+                </div>
+              )}
+
+              <div>
+                <label className="text-[11px] font-medium text-slate-500">题干（支持 LaTeX $...$ 与代码块）</label>
+                <textarea
+                  rows={3}
+                  value={d.prompt}
+                  onChange={(e) => updateDraft(idx, { prompt: e.target.value })}
+                  className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                />
+              </div>
+
+              {d.qtype === 'single' && (
+                <div>
+                  <label className="text-[11px] font-medium text-slate-500">选项（每行一个）</label>
+                  <textarea
+                    rows={3}
+                    value={(d.options || []).join('\n')}
+                    onChange={(e) =>
+                      updateDraft(idx, {
+                        options: e.target.value.split('\n').filter((l) => l.trim()),
+                      })
+                    }
+                    className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <label className="text-[11px] font-medium text-slate-500">
+                    标准答案（无则留空，刷题时可用 AI 生成）
+                  </label>
+                  <input
+                    type="text"
+                    value={d.answer}
+                    onChange={(e) => updateDraft(idx, { answer: e.target.value })}
+                    className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] font-medium text-slate-500">章节 / 知识点</label>
+                  <input
+                    type="text"
+                    value={d.chapter}
+                    onChange={(e) => updateDraft(idx, { chapter: e.target.value })}
+                    className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                  />
+                </div>
+              </div>
+
+              <details className="rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2 text-sm">
+                <summary className="cursor-pointer select-none text-xs font-medium text-slate-500">
+                  解析 / 采分点
+                  {d.analysis?.trim() ? '（已识别，点击展开查看/编辑）' : '（点击展开编辑）'}
+                </summary>
+                <div className="mt-3 space-y-3">
+                  <div>
+                    <label className="text-[11px] font-medium text-slate-500">
+                      解析 / 解答过程
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={d.analysis}
+                      onChange={(e) => updateDraft(idx, { analysis: e.target.value })}
+                      className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] font-medium text-slate-500">
+                      评分细则（简答/画图题）
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={d.rubric}
+                      onChange={(e) => updateDraft(idx, { rubric: e.target.value })}
+                      className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                    />
+                  </div>
+                </div>
+              </details>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}

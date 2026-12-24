@@ -1,0 +1,32 @@
+# Local runtime data: SQLite database, API Key, uploaded PDFs and handwriting snapshots
+backend/data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Python virtual environment and caches
+backend/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Frontend dependencies
+frontend/node_modules/
+
+# Secrets and local configuration
+.env
+.env.*
+*.key
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
