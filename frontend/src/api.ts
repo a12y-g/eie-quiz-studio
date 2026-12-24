@@ -237,9 +237,15 @@ export const api = {
     bank_id: number
     source_file: string
     skip_duplicates?: boolean
+    update_existing_answers?: boolean
     questions: DraftImportQuestion[]
   }) =>
-    req<{ ok: boolean; inserted: number; skipped_duplicates?: number }>('/api/imports/commit', {
+    req<{
+      ok: boolean
+      inserted: number
+      skipped_duplicates?: number
+      updated_answers?: number
+    }>('/api/imports/commit', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),

@@ -172,6 +172,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
   const [drafts, setDrafts] = useState<DraftImportQuestion[]>([])
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
   const [skipDuplicates, setSkipDuplicates] = useState(true)
+  const [updateExistingAnswers, setUpdateExistingAnswers] = useState(false)
 
   // Smart local folder scanning (zero token)
   const [defaultFolder, setDefaultFolder] = useState<DefaultFolderInfo | null>(null)
@@ -598,18 +599,24 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
         bankIdNum = created.id
         createdNewBank = true
       }
-      const res = await api.commitImport({
-        bank_id: bankIdNum,
-        source_file: inspectInfo?.original_name || '智能文件夹/手动导入',
-        skip_duplicates: skipDuplicates,
-        questions: drafts,
-      })
-      const skipped = res.skipped_duplicates || 0
-      let text =
-        res.inserted > 0
-          ? `成功入库 ${res.inserted} 道题目`
-          : '没有新题目入库'
-      if (skipped > 0) text += `，跳过 ${skipped} 道重复题`
+        const res = await api.commitImport({
+          bank_id: bankIdNum,
+          source_file: inspectInfo?.original_name || '智能文件夹/手动导入',
+          skip_duplicates: skipDuplicates,
+          update_existing_answers: updateExistingAnswers,
+          questions: drafts,
+        })
+        const skipped = res.skipped_duplicates || 0
+        const updatedAnswers = res.updated_answers || 0
+        let text =
+          res.inserted > 0
+            ? `成功入库 ${res.inserted} 道题目`
+            : '没有新题目入库'
+        if (skipped > 0) text += `，跳过 ${skipped} 道重复题`
+        if (updatedAnswers > 0) text += `，为 ${updatedAnswers} 道已有题目补录了缺失答案/解析`
+        if (updateExistingAnswers && skipped > 0 && updatedAnswers === 0) {
+          text += '，重复题未发现可补录的空答案'
+        }
       text += '！现在就可以去「刷题」页面练习。'
       setMsg({ type: 'ok', text })
       setDrafts([])
@@ -1269,16 +1276,35 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                 />
               )}
               <label
-                className="inline-flex items-center gap-1.5 text-xs text-slate-500 select-none"
+                className={`inline-flex items-center gap-1.5 text-xs text-slate-500 select-none ${
+                  updateExistingAnswers ? 'opacity-50' : ''
+                }`}
                 title="按题干指纹跳过目标题库中已经存在的题目"
               >
                 <input
                   type="checkbox"
                   checked={skipDuplicates}
                   onChange={(e) => setSkipDuplicates(e.target.checked)}
+                  disabled={updateExistingAnswers}
                   className="accent-blue-600"
                 />
                 跳过重复题
+              </label>
+              <label
+                className="inline-flex items-center gap-1.5 text-xs text-slate-500 select-none"
+                title="重新解析包含答案的同一份 PDF/Word 后勾选；只给已有题目补空的答案、解析和采分点，不覆盖已有内容，也不会重复入库"
+              >
+                <input
+                  type="checkbox"
+                  checked={updateExistingAnswers}
+                  onChange={(e) => {
+                    const checked = e.target.checked
+                    setUpdateExistingAnswers(checked)
+                    if (checked) setSkipDuplicates(true)
+                  }}
+                  className="accent-blue-600"
+                />
+                重复题补录缺失答案
               </label>
             </div>
 

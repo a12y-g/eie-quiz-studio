@@ -672,6 +672,7 @@ class CommitImportReq(BaseModel):
     bank_id: int
     source_file: str = ""
     skip_duplicates: bool = True
+    update_existing_answers: bool = False
     questions: list[dict[str, Any]]
 
 
@@ -1631,26 +1632,36 @@ def commit_import(payload: CommitImportReq):
     ts = now_iso()
     inserted = 0
     skipped = 0
+    updated_answers = 0
     with get_conn() as conn:
         bank = conn.execute("SELECT id FROM banks WHERE id = ?", (payload.bank_id,)).fetchone()
         if not bank:
             raise HTTPException(status_code=404, detail="目标题库不存在")
-        existing_hashes = set()
-        if payload.skip_duplicates:
+        existing_by_prompt: dict[str, dict[str, Any]] = {}
+        if payload.skip_duplicates or payload.update_existing_answers:
             rows = conn.execute(
-                "SELECT prompt FROM questions WHERE bank_id = ?", (payload.bank_id,)
+                """
+                SELECT id, prompt, answer, answer_source, analysis, rubric
+                FROM questions WHERE bank_id = ?
+                """,
+                (payload.bank_id,),
             ).fetchall()
-            existing_hashes = {_prompt_fingerprint(r["prompt"]) for r in rows if r["prompt"]}
+            for row in rows:
+                if not row["prompt"]:
+                    continue
+                existing_by_prompt[_prompt_fingerprint(row["prompt"])] = {
+                    "id": row["id"],
+                    "answer": row["answer"] or "",
+                    "answer_source": row["answer_source"] or "manual",
+                    "analysis": row["analysis"] or "",
+                    "rubric": row["rubric"] or "",
+                }
 
         for item in payload.questions:
             prompt = str(item.get("prompt") or "").strip()
             if not prompt:
                 continue
             fp = _prompt_fingerprint(prompt)
-            if payload.skip_duplicates and fp in existing_hashes:
-                skipped += 1
-                continue
-            existing_hashes.add(fp)
             qtype = str(item.get("qtype") or "short").strip().lower()
             if qtype not in QUESTION_TYPES:
                 qtype = "short"
@@ -1662,8 +1673,60 @@ def commit_import(payload: CommitImportReq):
             qtype = judgment_item["qtype"]
             options = judgment_item.get("options") or []
             answer = judgment_item.get("answer") or ""
+            incoming_analysis = str(item.get("analysis") or "").strip()
+            incoming_rubric = str(item.get("rubric") or "").strip()
+
+            existing = existing_by_prompt.get(fp)
+            if existing is not None:
+                if payload.update_existing_answers:
+                    existing_answer = str(existing.get("answer") or "").strip()
+                    existing_analysis = str(existing.get("analysis") or "").strip()
+                    existing_rubric = str(existing.get("rubric") or "").strip()
+                    new_answer = existing_answer or answer
+                    new_analysis = existing_analysis or incoming_analysis
+                    new_rubric = existing_rubric or incoming_rubric
+                    if (
+                        new_answer != existing_answer
+                        or new_analysis != existing_analysis
+                        or new_rubric != existing_rubric
+                    ):
+                        answer_source = (
+                            str(item.get("answer_source") or "manual").strip()
+                            if not existing_answer and answer
+                            else str(existing.get("answer_source") or "manual")
+                        )
+                        conn.execute(
+                            """
+                            UPDATE questions
+                            SET answer = ?, answer_source = ?, analysis = ?, rubric = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                new_answer,
+                                answer_source,
+                                new_analysis,
+                                new_rubric,
+                                ts,
+                                existing["id"],
+                            ),
+                        )
+                        updated_answers += 1
+                        existing.update(
+                            {
+                                "answer": new_answer,
+                                "answer_source": answer_source,
+                                "analysis": new_analysis,
+                                "rubric": new_rubric,
+                            }
+                        )
+                    skipped += 1
+                    continue
+                if payload.skip_duplicates:
+                    skipped += 1
+                    continue
+
             _, _, tags = _strict_import_meta(item, False)
-            conn.execute(
+            cur = conn.execute(
                 """
                 INSERT INTO questions (
                     bank_id, qtype, subject, chapter, difficulty, prompt, options_json,
@@ -1691,7 +1754,19 @@ def commit_import(payload: CommitImportReq):
                 ),
             )
             inserted += 1
-    return {"ok": True, "inserted": inserted, "skipped_duplicates": skipped}
+            existing_by_prompt[fp] = {
+                "id": cur.lastrowid,
+                "answer": answer,
+                "answer_source": str(item.get("answer_source") or "manual"),
+                "analysis": incoming_analysis,
+                "rubric": incoming_rubric,
+            }
+    return {
+        "ok": True,
+        "inserted": inserted,
+        "skipped_duplicates": skipped,
+        "updated_answers": updated_answers,
+    }
 
 
 @app.post("/api/imports/restore-zip")

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react'
-import { Download, Play, Plus, Search, Star, Trash2, FolderPlus } from 'lucide-react'
+import { Download, Pencil, Play, Plus, Search, Star, Trash2, FolderPlus } from 'lucide-react'
 import { api } from '../api'
 import {
   QTYPE_COLOR,
@@ -27,6 +27,11 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
   const [newBankName, setNewBankName] = useState('')
   const [showAddQ, setShowAddQ] = useState(false)
   const [keyBusyId, setKeyBusyId] = useState<number | null>(null)
+  const [missingAnswerOnly, setMissingAnswerOnly] = useState(false)
+  const [editingAnswer, setEditingAnswer] = useState<Question | null>(null)
+  const [answerDraft, setAnswerDraft] = useState('')
+  const [analysisDraft, setAnalysisDraft] = useState('')
+  const [savingAnswer, setSavingAnswer] = useState(false)
 
   // Manual create question form
   const [qForm, setQForm] = useState({
@@ -46,8 +51,8 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
       search: search.trim() || undefined,
       sort: sortBy === 'wrong_desc' ? 'wrong_desc' : undefined,
     })
-    setQuestions(list)
-  }, [selectedBankId, search, sortBy])
+    setQuestions(missingAnswerOnly ? list.filter((q) => !(q.answer || '').trim()) : list)
+  }, [selectedBankId, search, sortBy, missingAnswerOnly])
 
   useEffect(() => {
     load()
@@ -129,6 +134,45 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
       window.alert('更新重点标记失败，请刷新后重试。')
     } finally {
       setKeyBusyId(null)
+    }
+  }
+
+  const openAnswerEditor = (q: Question) => {
+    setEditingAnswer(q)
+    setAnswerDraft(q.answer || '')
+    setAnalysisDraft(q.analysis || '')
+  }
+
+  const closeAnswerEditor = () => {
+    if (savingAnswer) return
+    setEditingAnswer(null)
+  }
+
+  const handleSaveAnswer = async () => {
+    if (!editingAnswer || savingAnswer) return
+    if (!answerDraft.trim() && !analysisDraft.trim()) {
+      window.alert('请填写标准答案或解析后再保存。')
+      return
+    }
+    setSavingAnswer(true)
+    try {
+      const updated = await api.updateQuestion(editingAnswer.id, {
+        answer: answerDraft.trim(),
+        analysis: analysisDraft.trim(),
+        answer_source: 'manual',
+      })
+      setQuestions((prev) =>
+        prev.map((item) => (item.id === editingAnswer.id ? updated : item)),
+      )
+      setEditingAnswer(null)
+      onChanged()
+      if (missingAnswerOnly) {
+        void load()
+      }
+    } catch {
+      window.alert('保存标准答案失败，请重试。')
+    } finally {
+      setSavingAnswer(false)
     }
   }
 
@@ -344,6 +388,15 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
           <option value="default">默认顺序</option>
           <option value="wrong_desc">按错题次数从多到少</option>
         </select>
+        <label className="inline-flex items-center gap-1.5 px-2.5 py-2 text-sm text-slate-600 select-none">
+          <input
+            type="checkbox"
+            checked={missingAnswerOnly}
+            onChange={(e) => setMissingAnswerOnly(e.target.checked)}
+            className="accent-amber-500"
+          />
+          只看缺答案
+        </label>
       </div>
 
       {/* Question list */}
@@ -362,6 +415,11 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
                   </span>
                   <span className="text-xs px-2 py-0.5 rounded bg-slate-100 text-slate-700">{q.subject}</span>
                   {q.chapter && <span className="text-xs text-slate-400">{q.chapter}</span>}
+                  {!(q.answer || '').trim() && (
+                    <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
+                      缺答案
+                    </span>
+                  )}
                   {q.tags?.includes('待核查') && (
                     <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
                       待核查
@@ -389,6 +447,14 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
                 </div>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => openAnswerEditor(q)}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs text-slate-600 flex items-center gap-1"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  {q.answer?.trim() ? '编辑答案' : '补答案'}
+                </button>
                 <button
                   type="button"
                   onClick={() => handleToggleKey(q)}
@@ -425,6 +491,66 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
           ))
         )}
       </div>
+
+      {editingAnswer && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) closeAnswerEditor()
+          }}
+        >
+          <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl space-y-4">
+            <div>
+              <div className="text-lg font-bold text-slate-900">补录 / 编辑标准答案</div>
+              <div className="mt-0.5 text-xs text-slate-500">
+                保存后会标记为人工录入答案；解析和采分点可以留空。
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 max-h-40 overflow-y-auto text-sm text-slate-700">
+              <MarkdownMath content={editingAnswer.prompt} />
+            </div>
+            <div>
+              <label className="text-xs font-medium text-slate-600">标准答案</label>
+              <textarea
+                rows={3}
+                autoFocus
+                value={answerDraft}
+                onChange={(e) => setAnswerDraft(e.target.value)}
+                placeholder="填写标准答案；支持 LaTeX 与代码块"
+                className="mt-1.5 w-full px-3 py-2 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+              />
+            </div>
+            <div>
+              <label className="text-xs font-medium text-slate-600">解析 / 解题过程</label>
+              <textarea
+                rows={5}
+                value={analysisDraft}
+                onChange={(e) => setAnalysisDraft(e.target.value)}
+                placeholder="可选：填写解析或解题过程"
+                className="mt-1.5 w-full px-3 py-2 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={closeAnswerEditor}
+                disabled={savingAnswer}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-sm text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveAnswer}
+                disabled={savingAnswer}
+                className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium disabled:opacity-50"
+              >
+                {savingAnswer ? '保存中...' : '保存答案'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
