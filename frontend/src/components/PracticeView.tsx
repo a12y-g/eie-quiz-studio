@@ -15,6 +15,7 @@ import {
   Save,
   Send,
   Sparkles,
+  Star,
   XCircle,
   Zap,
 } from 'lucide-react'
@@ -38,6 +39,7 @@ import {
 interface Props {
   banks: Bank[]
   initialWrongOnly?: boolean
+  initialKeyOnly?: boolean
   initialQuestionId?: number | null
   onStatsChange?: () => void
   onNeedSettings?: () => void
@@ -54,22 +56,29 @@ const APPEAL_STARTERS = [
 ]
 
 const REVIEW_TAG = '待核查'
+const KEY_TAG = '重点'
 
 export const PracticeView: React.FC<Props> = ({
   banks,
   initialWrongOnly = false,
+  initialKeyOnly = false,
   initialQuestionId = null,
   onStatsChange,
   onNeedSettings,
 }) => {
   const [savedBookmark] = useState<PracticeBookmark | null>(() =>
-    initialWrongOnly || initialQuestionId ? null : readPracticeBookmark(),
+    initialWrongOnly || initialKeyOnly || initialQuestionId
+      ? null
+      : readPracticeBookmark(),
   )
   const [bankId, setBankId] = useState<string>(savedBookmark?.bankId ?? 'all')
   const [subject, setSubject] = useState<string>(savedBookmark?.subject ?? '全部')
   const [qtype, setQtype] = useState<string>(savedBookmark?.qtype ?? 'all')
   const [wrongOnly, setWrongOnly] = useState<boolean>(
     savedBookmark?.wrongOnly ?? initialWrongOnly,
+  )
+  const [keyOnly, setKeyOnly] = useState<boolean>(
+    savedBookmark?.keyOnly ?? initialKeyOnly,
   )
   const [unansweredOnly, setUnansweredOnly] = useState<boolean>(
     savedBookmark?.unansweredOnly ?? false,
@@ -102,6 +111,7 @@ export const PracticeView: React.FC<Props> = ({
   const [submitting, setSubmitting] = useState<boolean>(false)
   const [generating, setGenerating] = useState<boolean>(false)
   const [flagging, setFlagging] = useState<boolean>(false)
+  const [keyFlagging, setKeyFlagging] = useState<boolean>(false)
   const [showRef, setShowRef] = useState<boolean>(false)
   const [currentAttempt, setCurrentAttempt] = useState<Attempt | null>(null)
   const [objFeedback, setObjFeedback] = useState<{
@@ -128,6 +138,7 @@ export const PracticeView: React.FC<Props> = ({
   const bookmarkResumeRef = useRef<number | null>(savedBookmark?.questionId ?? null)
   const [bookmarkRestored, setBookmarkRestored] = useState<boolean>(Boolean(savedBookmark))
   const firstWrongOnlyEffect = useRef(true)
+  const firstKeyOnlyEffect = useRef(true)
 
   useEffect(() => {
     api
@@ -159,6 +170,11 @@ export const PracticeView: React.FC<Props> = ({
           (item) => Array.isArray(item.tags) && item.tags.includes(REVIEW_TAG),
         )
       }
+      if (keyOnly) {
+        list = list.filter(
+          (item) => Array.isArray(item.tags) && item.tags.includes(KEY_TAG),
+        )
+      }
       setQuestions(list)
       const resumeId = initialQuestionId ?? bookmarkResumeRef.current
       if (resumeId !== null && resumeId !== undefined) {
@@ -183,6 +199,7 @@ export const PracticeView: React.FC<Props> = ({
     wrongOnly,
     unansweredOnly,
     reviewOnly,
+    keyOnly,
     sortBy,
     initialQuestionId,
   ])
@@ -199,6 +216,20 @@ export const PracticeView: React.FC<Props> = ({
       setBookmarkRestored(false)
     }
   }, [initialWrongOnly])
+
+  useEffect(() => {
+    if (firstKeyOnlyEffect.current) {
+      firstKeyOnlyEffect.current = false
+      return
+    }
+    setKeyOnly(initialKeyOnly)
+    if (initialKeyOnly) {
+      setWrongOnly(false)
+      setUnansweredOnly(false)
+      setReviewOnly(false)
+      setBookmarkRestored(false)
+    }
+  }, [initialKeyOnly])
 
   useEffect(() => {
     loadQuestions()
@@ -227,7 +258,7 @@ export const PracticeView: React.FC<Props> = ({
   }
 
   useEffect(() => {
-    if (initialWrongOnly || loading || !q) return
+    if (initialWrongOnly || initialKeyOnly || loading || !q) return
     writePracticeBookmark({
       questionId: q.id,
       bankId,
@@ -237,9 +268,11 @@ export const PracticeView: React.FC<Props> = ({
       wrongOnly,
       unansweredOnly,
       reviewOnly,
+      keyOnly,
     })
   }, [
     initialWrongOnly,
+    initialKeyOnly,
     loading,
     q?.id,
     bankId,
@@ -249,6 +282,7 @@ export const PracticeView: React.FC<Props> = ({
     wrongOnly,
     unansweredOnly,
     reviewOnly,
+    keyOnly,
   ])
 
   // Reset per-question inputs when question changes
@@ -506,6 +540,7 @@ export const PracticeView: React.FC<Props> = ({
 
   const isFillHandwrite = q?.qtype === 'fill' && fillInputMode === 'handwrite'
   const isReviewFlagged = Boolean(q?.tags?.includes(REVIEW_TAG))
+  const isKeyFlagged = Boolean(q?.tags?.includes(KEY_TAG))
 
   const selectFillMode = (mode: 'type' | 'handwrite') => {
     setFillInputMode(mode)
@@ -533,6 +568,30 @@ export const PracticeView: React.FC<Props> = ({
       setError(e.message || '标记失败')
     } finally {
       setFlagging(false)
+    }
+  }
+
+  const handleToggleKeyFlag = async () => {
+    if (!q || keyFlagging) return
+    const nextTags = isKeyFlagged
+      ? (q.tags || []).filter((tag) => tag !== KEY_TAG)
+      : [...(q.tags || []), KEY_TAG]
+    setKeyFlagging(true)
+    setError(null)
+    try {
+      const updated = await api.updateQuestion(q.id, { tags: nextTags })
+      if (keyOnly && isKeyFlagged) {
+        const next = questions.filter((item) => item.id !== q.id)
+        setQuestions(next)
+        setIndex((prev) => Math.min(prev, Math.max(0, next.length - 1)))
+      } else {
+        setQuestions((prev) => prev.map((item) => (item.id === q.id ? updated : item)))
+      }
+      onStatsChange?.()
+    } catch (e: any) {
+      setError(e.message || '重点标记失败')
+    } finally {
+      setKeyFlagging(false)
     }
   }
 
@@ -669,6 +728,16 @@ export const PracticeView: React.FC<Props> = ({
             />
             只看待核查
           </label>
+
+          <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-sm text-slate-700 hover:bg-slate-100 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={keyOnly}
+              onChange={(e) => setKeyOnly(e.target.checked)}
+              className="accent-amber-500"
+            />
+            只看重点
+          </label>
         </div>
 
         <div className="flex items-center gap-2 text-sm text-slate-600">
@@ -782,6 +851,8 @@ export const PracticeView: React.FC<Props> = ({
           <div className="text-lg font-semibold text-slate-700">
             {reviewOnly
               ? '当前筛选下没有待核查题目！'
+              : keyOnly
+                ? '当前筛选下没有重点题！可以在刷题时点星星添加。'
               : unansweredOnly
                 ? '当前筛选下没有未做题！'
                 : wrongOnly
@@ -839,6 +910,25 @@ export const PracticeView: React.FC<Props> = ({
                 )}
               </div>
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleToggleKeyFlag}
+                  disabled={keyFlagging}
+                  aria-pressed={isKeyFlagged}
+                  title="标为重点题，之后可在侧栏「重点题」中集中复习"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium transition disabled:opacity-50 ${
+                    isKeyFlagged
+                      ? 'border-yellow-300 bg-yellow-50 text-yellow-800'
+                      : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-50'
+                  }`}
+                >
+                  <Star
+                    className={`w-3.5 h-3.5 ${
+                      isKeyFlagged ? 'fill-yellow-400 text-yellow-600' : ''
+                    }`}
+                  />
+                  {isKeyFlagged ? '已标重点' : '标为重点'}
+                </button>
                 <button
                   type="button"
                   onClick={handleToggleReviewFlag}

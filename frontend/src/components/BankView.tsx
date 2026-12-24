@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react'
-import { Download, Play, Plus, Search, Trash2, FolderPlus } from 'lucide-react'
+import { Download, Play, Plus, Search, Star, Trash2, FolderPlus } from 'lucide-react'
 import { api } from '../api'
 import {
   QTYPE_COLOR,
@@ -17,6 +17,8 @@ interface Props {
   onPracticeQuestion: (qId: number) => void
 }
 
+const KEY_TAG = '重点'
+
 export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion }) => {
   const [selectedBankId, setSelectedBankId] = useState<string>('all')
   const [search, setSearch] = useState('')
@@ -24,6 +26,7 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
   const [questions, setQuestions] = useState<Question[]>([])
   const [newBankName, setNewBankName] = useState('')
   const [showAddQ, setShowAddQ] = useState(false)
+  const [keyBusyId, setKeyBusyId] = useState<number | null>(null)
 
   // Manual create question form
   const [qForm, setQForm] = useState({
@@ -111,6 +114,22 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
     await api.deleteQuestion(id)
     onChanged()
     load()
+  }
+
+  const handleToggleKey = async (q: Question) => {
+    const tags = q.tags || []
+    const hasKey = tags.includes(KEY_TAG)
+    const nextTags = hasKey ? tags.filter((tag) => tag !== KEY_TAG) : [...tags, KEY_TAG]
+    setKeyBusyId(q.id)
+    try {
+      const updated = await api.updateQuestion(q.id, { tags: nextTags })
+      setQuestions((prev) => prev.map((item) => (item.id === q.id ? updated : item)))
+      onChanged()
+    } catch {
+      window.alert('更新重点标记失败，请刷新后重试。')
+    } finally {
+      setKeyBusyId(null)
+    }
   }
 
   const exportUrl =
@@ -348,6 +367,11 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
                       待核查
                     </span>
                   )}
+                  {q.tags?.includes(KEY_TAG) && (
+                    <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-yellow-50 text-yellow-700 border border-yellow-200">
+                      ★ 重点
+                    </span>
+                  )}
                   {(q.wrong_count || 0) > 0 && (
                     <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 tabular-nums">
                       错过 {q.wrong_count} 次{(q.attempt_count || 0) > 0 ? ` / 共 ${q.attempt_count} 次` : ''}
@@ -365,6 +389,23 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
                 </div>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => handleToggleKey(q)}
+                  disabled={keyBusyId === q.id}
+                  title={q.tags?.includes(KEY_TAG) ? '取消重点标识' : '标为重点题'}
+                  className={`p-1.5 rounded-lg transition disabled:opacity-40 ${
+                    q.tags?.includes(KEY_TAG)
+                      ? 'text-yellow-600 hover:bg-yellow-50'
+                      : 'text-slate-400 hover:text-yellow-600 hover:bg-yellow-50'
+                  }`}
+                >
+                  <Star
+                    className={`w-4 h-4 ${
+                      q.tags?.includes(KEY_TAG) ? 'fill-yellow-400' : ''
+                    }`}
+                  />
+                </button>
                 <button
                   type="button"
                   onClick={() => onPracticeQuestion(q.id)}

@@ -71,6 +71,7 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB upload guard
 _SCANNED_ROOTS: set[Path] = set()
 
 REVIEW_TAG = "待核查"
+KEY_TAG = "重点"
 _WARNING_PLACEHOLDERS = {
     "严格模式下发现的疑点；没有则填 []",
     "严格模式下发现的疑点",
@@ -724,6 +725,14 @@ def get_stats():
         answered = len(latest_rows)
         correct = sum(1 for r in latest_rows if r["is_correct"] == 1)
         wrong = sum(1 for r in latest_rows if r["is_correct"] == 0)
+        key_questions = 0
+        for row in conn.execute("SELECT tags_json FROM questions").fetchall():
+            try:
+                tags = json.loads(row["tags_json"] or "[]")
+            except Exception:
+                tags = []
+            if isinstance(tags, list) and any(str(t).strip() == KEY_TAG for t in tags):
+                key_questions += 1
         return {
             "total_questions": total_q,
             "total_banks": total_banks,
@@ -731,6 +740,7 @@ def get_stats():
             "answered_questions": answered,
             "correct_questions": correct,
             "wrong_questions": wrong,
+            "key_questions": key_questions,
             "accuracy": round(correct / answered * 100, 1) if answered else 0.0,
             "by_type": {r["qtype"]: r["cnt"] for r in by_type},
             "by_subject": {r["subject"]: r["cnt"] for r in by_subject},

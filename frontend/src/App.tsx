@@ -8,6 +8,7 @@ import {
   Menu,
   PenTool,
   Settings,
+  Star,
   X,
 } from 'lucide-react'
 import { api } from './api'
@@ -17,7 +18,7 @@ import { ImportView } from './components/ImportView'
 import { PracticeView } from './components/PracticeView'
 import { SettingsView } from './components/SettingsView'
 
-type Tab = 'practice' | 'wrong' | 'import' | 'banks' | 'settings'
+type Tab = 'practice' | 'wrong' | 'key' | 'import' | 'banks' | 'settings'
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<Tab>('practice')
@@ -60,6 +61,7 @@ export const App: React.FC = () => {
     label: string,
     Icon: React.FC<{ className?: string }>,
     badge?: number,
+    badgeClass?: string,
   ) => (
     <button
       type="button"
@@ -81,7 +83,9 @@ export const App: React.FC = () => {
       {badge !== undefined && badge > 0 && (
         <span
           className={`text-[11px] px-1.5 py-0.5 rounded-full tabular-nums ${
-            tab === id ? 'bg-white/20 text-white' : 'bg-rose-100 text-rose-700'
+            tab === id
+              ? 'bg-white/20 text-white'
+              : badgeClass || 'bg-rose-100 text-rose-700'
           }`}
         >
           {badge}
@@ -152,6 +156,7 @@ export const App: React.FC = () => {
           <nav className="space-y-1">
             {navItem('practice', '沉浸刷题', PenTool)}
             {navItem('wrong', '错题订正', BookOpen, stats?.wrong_questions)}
+            {navItem('key', '重点题', Star, stats?.key_questions, 'bg-amber-100 text-amber-700')}
             {navItem('import', '导入题库', FileUp)}
             {navItem('banks', '题库管理', Database)}
             {navItem('settings', 'API 设置', Settings)}
@@ -207,10 +212,11 @@ export const App: React.FC = () => {
 
       {/* Main Content */}
       <main className="min-w-0 flex-1 p-4 md:p-6 overflow-y-auto">
-        {(tab === 'practice' || tab === 'wrong') && (
+        {(tab === 'practice' || tab === 'wrong' || tab === 'key') && (
           <PracticeView
             banks={banks}
             initialWrongOnly={tab === 'wrong'}
+            initialKeyOnly={tab === 'key'}
             initialQuestionId={jumpQuestionId}
             onStatsChange={refreshMeta}
             onNeedSettings={() => setTab('settings')}

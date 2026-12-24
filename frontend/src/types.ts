@@ -91,6 +91,7 @@ export interface Stats {
   answered_questions: number
   correct_questions: number
   wrong_questions: number
+  key_questions: number
   accuracy: number
   by_type: Record<string, number>
   by_subject: Record<string, number>

@@ -44,6 +44,10 @@ CROSS_PAGE_TEXT_RULE = (
     "page_number 填题干起始页，source_quote 可以跨页摘录。"
 )
 
+# qwen3-vl-flash supports up to 32K output tokens. The old 8K ceiling
+# truncated dense pages in the middle of the JSON array.
+VISION_MAX_TOKENS = 32768
+
 
 def _strict_prompt_parts(strict_mode: bool) -> tuple[str, str]:
     """Return (extra JSON schema fields, extra prompt rules) for strict mode."""
@@ -174,6 +178,13 @@ def _extract_json_block(text: str) -> Any:
             "leqslant", "geqslant", "triangle", "longrightarrow", "leftarrow",
             "rightarrow", "Leftarrow", "Rightarrow", "leftrightarrow", "not",
             "sim", "propto", "oplus", "otimes", "perp", "parallel", "star",
+            "underset", "overset", "underbrace", "overbrace", "uparrow",
+            "downarrow", "updownarrow", "Uparrow", "Downarrow", "Updownarrow",
+            "upsilon", "Upsilon", "big", "Big", "bigg", "Bigg", "bigl", "bigr",
+            "Bigl", "Bigr", "boxed", "boldsymbol", "operatorname", "displaystyle",
+            "textstyle", "scriptstyle", "limits", "nolimits", "stackrel",
+            "substack", "textbf", "textrm", "textit", "texttt", "textsf",
+            "textnormal",
         )
         latex_re = (
             r"(?<!\\)\\(?=(?:" + "|".join(re.escape(c) for c in latex_commands)
@@ -183,6 +194,11 @@ def _extract_json_block(text: str) -> Any:
         # Models sometimes emit LaTeX such as \{ or \_ inside a JSON string.
         # Those are invalid JSON escapes but easy to repair locally.
         repaired = re.sub(r'(?<!\\)\\(?!["\\/bfnrtu])', r"\\\\", repaired)
+        # LaTeX commands starting with u (e.g. \underset) otherwise look like
+        # a broken JSON unicode escape. Keep valid \uXXXX escapes intact.
+        repaired = re.sub(
+            r'(?<!\\)\\u(?![0-9a-fA-F]{4})', r"\\\\u", repaired
+        )
         for source in (candidate, repaired):
             for strict in (True, False):
                 try:
@@ -308,10 +324,10 @@ def parse_page_image_to_questions(
             },
         ],
         temperature=0.1,
-        # A dense page can easily contain 8-15 full questions with formulas.
-        # Without an explicit budget the provider default may cut the JSON in
-        # half and make the whole page un-parseable.
-        max_tokens=8192,
+        # Dense pages can contain far more than 8K tokens of question JSON.
+        # The model supports up to 32K output, so keep enough room to finish
+        # the whole JSON array instead of truncating it.
+        max_tokens=VISION_MAX_TOKENS,
         fast_mode=_fast_mode_enabled(settings),
     )
     raw = resp.choices[0].message.content or "{}"
@@ -432,7 +448,7 @@ def parse_page_with_context_to_questions(
             {"role": "user", "content": content},
         ],
         temperature=0.1,
-        max_tokens=8192,
+        max_tokens=VISION_MAX_TOKENS,
         fast_mode=_fast_mode_enabled(settings),
     )
     raw = resp.choices[0].message.content or "{}"

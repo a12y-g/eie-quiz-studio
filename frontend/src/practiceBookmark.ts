@@ -9,6 +9,7 @@ export interface PracticeBookmark {
   wrongOnly: boolean
   unansweredOnly: boolean
   reviewOnly: boolean
+  keyOnly: boolean
   savedAt: number
 }
 
@@ -32,6 +33,7 @@ export function readPracticeBookmark(): PracticeBookmark | null {
       wrongOnly: unansweredOnly ? false : Boolean(data.wrongOnly),
       unansweredOnly,
       reviewOnly: Boolean(data.reviewOnly),
+      keyOnly: Boolean(data.keyOnly),
       savedAt: Number(data.savedAt) || Date.now(),
     }
   } catch {
