@@ -17,6 +17,29 @@ DB_PATH = DATA_DIR / "quiz_studio.db"
 for d in (DATA_DIR, MEDIA_DIR, IMAGES_DIR, DRAWINGS_DIR, UPLOADS_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
+QUESTION_TYPES = ("single", "multi", "fill", "short", "drawing")
+_QUESTION_TYPE_CHECK = "('single', 'multi', 'fill', 'short', 'drawing')"
+QUESTIONS_TABLE_BODY = f"""
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bank_id INTEGER NOT NULL,
+                qtype TEXT NOT NULL CHECK(qtype IN {_QUESTION_TYPE_CHECK}),
+                subject TEXT NOT NULL DEFAULT '通用',
+                chapter TEXT NOT NULL DEFAULT '',
+                difficulty INTEGER NOT NULL DEFAULT 2,
+                prompt TEXT NOT NULL,
+                options_json TEXT NOT NULL DEFAULT '[]',
+                answer TEXT NOT NULL DEFAULT '',
+                answer_source TEXT NOT NULL DEFAULT 'manual',
+                analysis TEXT NOT NULL DEFAULT '',
+                rubric TEXT NOT NULL DEFAULT '',
+                image_path TEXT NOT NULL DEFAULT '',
+                source_file TEXT NOT NULL DEFAULT '',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (bank_id) REFERENCES banks(id) ON DELETE CASCADE
+"""
+
 
 def now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
@@ -38,7 +61,60 @@ def get_conn():
         conn.close()
 
 
+def _migrate_questions_for_multi() -> None:
+    """Rebuild the questions table when an old DB lacks the ``multi`` qtype."""
+    conn = sqlite3.connect(str(DB_PATH), timeout=30, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'questions'"
+        ).fetchone()
+        if not row or "'multi'" in (row["sql"] or ""):
+            return
+
+        conn.execute("PRAGMA foreign_keys=OFF")
+        backup_path = DB_PATH.with_name(
+            f"{DB_PATH.name}.bak-pre-multi-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        )
+        dst = sqlite3.connect(str(backup_path))
+        try:
+            conn.backup(dst)
+        finally:
+            dst.close()
+
+        conn.executescript(
+            f"""
+            BEGIN;
+            CREATE TABLE questions_new ({QUESTIONS_TABLE_BODY});
+            INSERT INTO questions_new (
+                id, bank_id, qtype, subject, chapter, difficulty, prompt, options_json,
+                answer, answer_source, analysis, rubric, image_path, source_file,
+                tags_json, created_at, updated_at
+            )
+            SELECT
+                id, bank_id, qtype, subject, chapter, difficulty, prompt, options_json,
+                answer, answer_source, analysis, rubric, image_path, source_file,
+                tags_json, created_at, updated_at
+            FROM questions;
+            DROP TABLE questions;
+            ALTER TABLE questions_new RENAME TO questions;
+            CREATE INDEX IF NOT EXISTS idx_questions_bank ON questions(bank_id);
+            CREATE INDEX IF NOT EXISTS idx_questions_type ON questions(qtype);
+            COMMIT;
+            """
+        )
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
 def init_db() -> None:
+    _migrate_questions_for_multi()
     with get_conn() as conn:
         conn.executescript(
             """
@@ -55,26 +131,7 @@ def init_db() -> None:
                 created_at TEXT NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS questions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                bank_id INTEGER NOT NULL,
-                qtype TEXT NOT NULL CHECK(qtype IN ('single', 'fill', 'short', 'drawing')),
-                subject TEXT NOT NULL DEFAULT '通用',
-                chapter TEXT NOT NULL DEFAULT '',
-                difficulty INTEGER NOT NULL DEFAULT 2,
-                prompt TEXT NOT NULL,
-                options_json TEXT NOT NULL DEFAULT '[]',
-                answer TEXT NOT NULL DEFAULT '',
-                answer_source TEXT NOT NULL DEFAULT 'manual',
-                analysis TEXT NOT NULL DEFAULT '',
-                rubric TEXT NOT NULL DEFAULT '',
-                image_path TEXT NOT NULL DEFAULT '',
-                source_file TEXT NOT NULL DEFAULT '',
-                tags_json TEXT NOT NULL DEFAULT '[]',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                FOREIGN KEY (bank_id) REFERENCES banks(id) ON DELETE CASCADE
-            );
+            CREATE TABLE IF NOT EXISTS questions (__QUESTIONS_TABLE_BODY__);
 
             CREATE TABLE IF NOT EXISTS attempts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -94,7 +151,7 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_questions_bank ON questions(bank_id);
             CREATE INDEX IF NOT EXISTS idx_questions_type ON questions(qtype);
             CREATE INDEX IF NOT EXISTS idx_attempts_question ON attempts(question_id);
-            """
+            """.replace("__QUESTIONS_TABLE_BODY__", QUESTIONS_TABLE_BODY)
         )
 
         # Default settings (do not overwrite existing values)

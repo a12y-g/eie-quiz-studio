@@ -41,7 +41,29 @@ interface ScanConfig {
   parseMode: 'vision' | 'text'
 }
 
-const QUESTION_TYPES: QuestionType[] = ['single', 'fill', 'short', 'drawing']
+const QUESTION_TYPES: QuestionType[] = ['single', 'multi', 'fill', 'short', 'drawing']
+const VISION_CONTEXT_PAGES = 2
+
+function nextVisionContextPages(page: number, endPage: number): number[] {
+  return Array.from({ length: VISION_CONTEXT_PAGES }, (_, i) => page + i + 1).filter(
+    (n) => n <= endPage,
+  )
+}
+
+function visionContextPages(page: number, startPage: number, endPage: number): number[] {
+  const pages: number[] = []
+  if (page > startPage) pages.push(page - 1)
+  pages.push(...nextVisionContextPages(page, endPage))
+  return pages
+}
+
+function choiceLetters(value: string): string {
+  const text = String(value || '')
+    .trim()
+    .replace(/[\s,，、;；/|.．]+/g, '')
+  if (!/^[A-Fa-f]+$/.test(text)) return ''
+  return Array.from(new Set(text.toUpperCase().split(''))).sort().join('')
+}
 
 const CATEGORY_STYLE: Record<ScanCategory, string> = {
   question_bank: 'bg-emerald-50 text-emerald-700 border-emerald-200',
@@ -103,9 +125,17 @@ function jsonQuestionToDraft(
   sourceFile?: string,
 ): DraftImportQuestion {
   const rawType = String(q?.qtype || 'short')
-  const qtype = (QUESTION_TYPES.includes(rawType as QuestionType)
+  let qtype = (QUESTION_TYPES.includes(rawType as QuestionType)
     ? rawType
     : 'short') as QuestionType
+  if (
+    qtype === 'single' &&
+    Array.isArray(q?.options) &&
+    q.options.length >= 2 &&
+    choiceLetters(q?.answer || '').length > 1
+  ) {
+    qtype = 'multi'
+  }
   return {
     qtype,
     subject: q?.subject || fallbackSubject,
@@ -374,12 +404,19 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
         const s = Math.max(1, Math.min(startPage, inspectInfo.page_count))
         const e = Math.max(s, Math.min(endPage, inspectInfo.page_count))
         for (let p = s; p <= e; p++) {
-          setProgressText(`正在用阿里云百炼视觉模型识别第 ${p} / ${e} 页并裁剪电路图...`)
+          const contextPages = visionContextPages(p, s, e)
+          setProgressText(
+            `正在用视觉模型识别第 ${p} / ${e} 页并裁剪电路图` +
+              (contextPages.length
+                ? `（附带第 ${contextPages.join('、')} 页上下文，用于合并跨页题）...`
+                : '...'),
+          )
           const res = await api.parsePdfPage({
             file_token: inspectInfo.file_token,
             page_number: p,
             default_subject: defaultSubject,
             strict_mode: strictMode,
+            context_pages: contextPages,
           })
           const withSource = res.questions.map((q) => ({
             ...q,
@@ -477,14 +514,20 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
             parseNotes.push(`「${entry.name}」${textParseNote(res)}`)
           } else {
             for (let p = s; p <= e; p++) {
+              const contextPages = visionContextPages(p, s, e)
               setProgressText(
-                `正在识别「${entry.name}」第 ${p} / ${e} 页（文件 ${fi + 1}/${selected.length}）`,
+                `正在识别「${entry.name}」第 ${p} / ${e} 页` +
+                  (contextPages.length
+                    ? `（附带第 ${contextPages.join('、')} 页跨页上下文）`
+                    : '') +
+                  `（文件 ${fi + 1}/${selected.length}）`,
               )
               const res = await api.parsePdfPage({
                 file_token: info.file_token,
                 page_number: p,
                 default_subject: cfg.subject,
                 strict_mode: strictMode,
+                context_pages: contextPages,
               })
               const withSource = res.questions.map((q) => ({
                 ...q,
@@ -616,7 +659,21 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
   }
 
   const updateDraft = (idx: number, patch: Partial<DraftImportQuestion>) => {
-    setDrafts((prev) => prev.map((d, i) => (i === idx ? { ...d, ...patch } : d)))
+    setDrafts((prev) =>
+      prev.map((d, i) => {
+        if (i !== idx) return d
+        const next = { ...d, ...patch }
+        if (
+          (patch.answer !== undefined || patch.options !== undefined) &&
+          next.qtype === 'single' &&
+          (next.options?.length || 0) >= 2 &&
+          choiceLetters(next.answer || '').length > 1
+        ) {
+          next.qtype = 'multi'
+        }
+        return next
+      }),
+    )
   }
 
   const removeDraft = (idx: number) => {
@@ -937,6 +994,13 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                     />
                     严格提取
                   </label>
+                  {selectedEntries.some(
+                    (e) => e.ext === '.pdf' && scanConfigs[e.path]?.parseMode === 'vision',
+                  ) && (
+                    <span className="text-[11px] text-slate-400">
+                      视觉模式会自动附带前后页作为跨页上下文，Token 会更高
+                    </span>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -1072,6 +1136,12 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                       ? `（共 ${inspectInfo.page_count} 页；题干和答案分页时请把答案页也选进范围）`
                       : `（共 ${inspectInfo.page_count} 页，建议一次 3~5 页以方便校对）`}
                   </span>
+                </div>
+              )}
+
+              {inspectInfo.mode === 'pdf_vision' && pdfParseMode === 'vision' && (
+                <div className="w-full text-[11px] text-slate-400">
+                  视觉解析会自动附带前后页作为跨页上下文，Token 消耗会高于逐页解析。
                 </div>
               )}
 
@@ -1390,9 +1460,11 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                 </details>
               )}
 
-              {d.qtype === 'single' && (
+              {(d.qtype === 'single' || d.qtype === 'multi') && (
                 <div>
-                  <label className="text-[11px] font-medium text-slate-500">选项（每行一个）</label>
+                  <label className="text-[11px] font-medium text-slate-500">
+                    选项（每行一个{d.qtype === 'multi' ? '；多选题答案填多个字母如 ABD' : ''}）
+                  </label>
                   <textarea
                     rows={3}
                     value={(d.options || []).join('\n')}
@@ -1409,7 +1481,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <div>
                   <label className="text-[11px] font-medium text-slate-500">
-                    标准答案（无则留空，刷题时可用 AI 生成）
+                    标准答案（多选填多个字母如 ABD；无则留空，刷题时可用 AI 生成）
                   </label>
                   <input
                     type="text"

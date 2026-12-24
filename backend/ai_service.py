@@ -17,17 +17,31 @@ JUDGMENT_JSON_RULE = (
     '"answer" 填 "A"（对/√/正确）或 "B"（错/×/错误）；不要只写 √/×。'
 )
 
+CHOICE_TYPE_RULE = (
+    '选择题必须区分单选和多选：只有一个正确选项输出 "qtype": "single"；'
+    '有两个或以上正确选项（答案包含多个选项字母，如 "ABD"），'
+    '或题干明确是多选题时，输出 "qtype": "multi"，"answer" 填多个连续字母'
+    '（如 "ABD"）。不要把所有选择题都写成 single。'
+)
+
 STRICT_EXTRACTION_RULE = """【严格提取模式（必须遵守）】
 1. 题干必须忠实于原文。允许把公式排版成 LaTeX，但不得改变系数、指数、符号、积分路径或条件；禁止改写、缩写、补全缺失条件。
 2. 不得为了套用标准公式而自行添加或删除因子（例如 1/(2πi)）；原文没有的不要加，原文有的要保留。
 3. 若题干缺少必要条件（如积分路径 C、变量范围、符号定义），不要猜测，在 warnings 中写明。
 4. answer 和 analysis 只能来自原文的答案/解析区；如果原文没有答案区或没有对应答案，留空即可，禁止自行求解或编造，也不要仅因缺少答案而写 warning。
 5. 每道题必须返回 source_quote：从原文中逐字摘录对应题干的关键片段，不能用改写后的题干代替。
-6. 只有确有疑点才写 warnings；没有疑点填 []。"""
+6. 只有确有疑点才写 warnings；没有疑点时 warnings 必须是空数组 []，不要填写示例文字或泛泛的说明。"""
 
 STRICT_SCHEMA_FIELDS = (
     ',\n      "source_quote": "原文中对应题目的关键片段（逐字摘录）",'
-    '\n      "warnings": ["严格模式下发现的疑点；没有则填 []"]'
+    '\n      "warnings": []'
+)
+
+CROSS_PAGE_TEXT_RULE = (
+    "跨页/跨段题目规则：如果一道题从上一页/上一段延续到下一页/下一段"
+    "（题干、选项或问题被分页/分段），只要本次输入中包含前后连续内容，"
+    "就必须合并为同一道题，禁止按页/段截断或拆成两道题；"
+    "page_number 填题干起始页，source_quote 可以跨页摘录。"
 )
 
 
@@ -249,13 +263,13 @@ def parse_page_image_to_questions(
 {{
   "questions": [
     {{
-      "qtype": "single | fill | short | drawing",
+      "qtype": "single | multi | fill | short | drawing",
       "subject": "电路 / 模电 / 数电 / 数据结构 / 其他",
       "chapter": "识别到的章节或知识点（可空）",
       "difficulty": 2,
       "prompt": "完整题干（不含选项，公式用 $...$，代码用 ```c ... ```）",
       "options": ["A. 选项内容", "B. 选项内容", "C. 选项内容", "D. 选项内容"],
-      "answer": "标准答案（单选只填单个字母如 A；填空多空用 || 分隔；若原图无答案则留空字符串）",
+      "answer": "标准答案（单选填单个字母如 A；多选填多个字母如 ABD；填空多空用 || 分隔；若原图无答案则留空字符串）",
       "analysis": "原图自带解析（若无则留空）",
       "rubric": "简答题/画图题的采分点提示（可留空）",
       "diagram_bbox": [ymin, xmin, ymax, xmax],
@@ -267,6 +281,7 @@ def parse_page_image_to_questions(
 要求：
 1. `qtype` 判断规则：
    - 单选题 -> `single`
+   - 多选题（两个或以上正确选项，或题干要求选出多个）-> `multi`，`answer` 填多个字母如 "ABD"
    - 判断题 -> `single`，`options` 固定为 ["A. 对", "B. 错"]，`answer` 填 A（对/√/正确）或 B（错/×/错误）
    - 填空题 -> `fill`
    - 要求“画出/绘制/作出电路图、等效电路、波形图、波特图、AVL树、哈夫曼树、最小生成树、流程图”的题 -> `drawing`
@@ -296,6 +311,127 @@ def parse_page_image_to_questions(
         # A dense page can easily contain 8-15 full questions with formulas.
         # Without an explicit budget the provider default may cut the JSON in
         # half and make the whole page un-parseable.
+        max_tokens=8192,
+        fast_mode=_fast_mode_enabled(settings),
+    )
+    raw = resp.choices[0].message.content or "{}"
+    finish_reason = getattr(resp.choices[0], "finish_reason", None)
+    if finish_reason == "length":
+        raise ValueError(
+            "模型输出达到长度上限，JSON 被截断。请把解析页码拆小一些后重试。"
+        )
+    parsed = _extract_json_block(raw)
+    if isinstance(parsed, dict):
+        items = parsed.get("questions", [])
+    elif isinstance(parsed, list):
+        items = parsed
+    else:
+        items = []
+    return items if isinstance(items, list) else []
+
+
+def parse_page_with_context_to_questions(
+    page_png_bytes: bytes,
+    page_number: int,
+    context_pages: list[tuple[int, bytes]],
+    default_subject: str = "电路",
+    model_override: Optional[str] = None,
+    strict_mode: bool = True,
+) -> list[dict[str, Any]]:
+    """Extract questions starting on one page, using adjacent pages for context."""
+    client, settings = _build_client()
+    model = (model_override or settings.get("import_model") or "qwen3-vl-flash").strip()
+    max_side = max(1400, int(settings.get("max_image_size", "1200") or 1200))
+    current_url = _bytes_to_data_url(
+        page_png_bytes, max_side=max_side, prefer_jpeg=_prefer_jpeg(settings)
+    )
+    context_data = [
+        (
+            int(pno),
+            _bytes_to_data_url(
+                png, max_side=max_side, prefer_jpeg=_prefer_jpeg(settings)
+            ),
+        )
+        for pno, png in context_pages
+        if int(pno) != int(page_number)
+    ]
+    previous_context = [(pno, url) for pno, url in context_data if pno < page_number]
+    next_context = [(pno, url) for pno, url in context_data if pno > page_number]
+    prev_label = "、".join(f"第 {pno} 页" for pno, _ in previous_context) or "无"
+    next_label = "、".join(f"第 {pno} 页" for pno, _ in next_context) or "无"
+
+    system_prompt = (
+        "你是电子信息工程专业（电路分析、模拟电子技术、数字电子技术、数据结构、信号与系统等）的题库数字化专家。"
+        "请仔细识别图片中的每一道题目，准确保留下标、上标、希腊字母、复数、积分、矩阵、二极管/运放符号和代码缩进，"
+        "所有数学公式使用 LaTeX（行内用 $...$，独立公式用 $$...$$），代码用 Markdown 代码块包裹。"
+        "严格只输出合法 JSON 对象，不要附加任何解释性文字。"
+    )
+
+    strict_fields, strict_rules = _strict_prompt_parts(strict_mode)
+
+    user_prompt = f"""这是试卷/题库中连续的几页。当前要提取的是第 {page_number} 页；上一页上下文：{prev_label}；后续上下文页：{next_label}。
+请只提取**起始页为第 {page_number} 页**的题目，输出如下 JSON 格式：
+{{
+  "questions": [
+    {{
+      "qtype": "single | multi | fill | short | drawing",
+      "subject": "电路 / 模电 / 数电 / 数据结构 / 其他",
+      "chapter": "识别到的章节或知识点（可空）",
+      "difficulty": 2,
+      "prompt": "完整题干（不含选项，公式用 $...$，代码用 ```c ... ```）",
+      "options": ["A. 选项内容", "B. 选项内容", "C. 选项内容", "D. 选项内容"],
+      "answer": "标准答案（单选填单个字母如 A；多选填多个字母如 ABD；填空多空用 || 分隔；若原图无答案则留空字符串）",
+      "analysis": "原图自带解析（若无则留空）",
+      "rubric": "简答题/画图题的采分点提示（可留空）",
+      "page_number": 0,
+      "diagram_page": 0,
+      "diagram_bbox": [ymin, xmin, ymax, xmax],
+      "tags": ["标签1"]{strict_fields}
+    }}
+  ]
+}}
+
+要求：
+1. `qtype` 判断规则：
+   - 单选题 -> `single`
+   - 多选题（两个或以上正确选项，或题干要求选出多个）-> `multi`，`answer` 填多个字母如 "ABD"
+   - 判断题 -> `single`，`options` 固定为 ["A. 对", "B. 错"]，`answer` 填 A（对/√/正确）或 B（错/×/错误）
+   - 填空题 -> `fill`
+   - 要求“画出/绘制/作出电路图、等效电路、波形图、波特图、AVL树、哈夫曼树、最小生成树、流程图”的题 -> `drawing`
+   - 简答、计算、分析、证明、代码编写题 -> `short`
+2. `page_number` 必须填题目真正的起始页。只输出起始页为第 {page_number} 页的题目；不要输出起始于上一页或后续上下文页的题目，它们会由对应页处理。
+3. 如果一道题从第 {page_number} 页开始并在后面的上下文页继续（题干、选项、问题或答案被分页），只要上下文页里有连续内容，必须合并成同一道题，禁止按页截断或拆成两道题。合并后的 `page_number` 填 {page_number}，`source_quote` 可以跨页摘录。
+4. 如果本页开头是上一页题目的续写（结合上一页上下文可以确认上一页已经开始），不要把它另当新题提取；只提取起始于本页的题目。若题目其实起始于本页，则正常提取。
+5. 有配图时，`diagram_page` 填配图所在页码（可以是上下文页），`diagram_bbox` 用紧贴该图的归一化坐标 [ymin, xmin, ymax, xmax]（范围 0~1000）；无配图时 `diagram_page` 为 null，`diagram_bbox` 为 null。
+6. 选项放在 `options` 数组中；非选择题 `options` 设为 `[]`。
+7. `answer`、`analysis`、`rubric` 只有在图片中确实出现时才填写；如果原图没有答案或解析，请保持空字符串，**不要自行解题或补写解析**（后续需要时由单独功能生成）。
+8. 如果题目明显在提供的后续上下文页之后仍有续页，请在 warnings 中注明；不要猜测后面的内容。
+9. 不要在 JSON 前后添加任何解释文字。
+{strict_rules}
+"""
+
+    content: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
+    for pno, url in previous_context:
+        content.append(
+            {"type": "text", "text": f"【第 {pno} 页（上一页上下文，用于判断是否续写）】"}
+        )
+        content.append({"type": "image_url", "image_url": {"url": url}})
+    content.append({"type": "text", "text": f"【第 {page_number} 页（当前提取页）】"})
+    content.append({"type": "image_url", "image_url": {"url": current_url}})
+    for pno, url in next_context:
+        content.append(
+            {"type": "text", "text": f"【第 {pno} 页（后续上下文，仅用于补全跨页题）】"}
+        )
+        content.append({"type": "image_url", "image_url": {"url": url}})
+
+    resp = _create_chat_completion(
+        client,
+        model=model,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": content},
+        ],
+        temperature=0.1,
         max_tokens=8192,
         fast_mode=_fast_mode_enabled(settings),
     )
@@ -350,13 +486,13 @@ def parse_docx_text_to_questions(
 {{
   "questions": [
     {{
-      "qtype": "single | fill | short | drawing",
+      "qtype": "single | multi | fill | short | drawing",
       "subject": "{default_subject}",
       "chapter": "",
       "difficulty": 2,
       "prompt": "题干",
       "options": ["A. ...", "B. ..."],
-      "answer": "标准答案（单选只写字母；无答案留空）",
+      "answer": "标准答案（单选填单个字母；多选填多个字母如 ABD；无答案留空）",
       "analysis": "解析（无则留空）",
       "rubric": "",
       "image_path": "若题干附近有 [图片: /media/images/xxx] 则填入该 URL，否则留空",
@@ -366,6 +502,8 @@ def parse_docx_text_to_questions(
 }}
 
 {JUDGMENT_JSON_RULE}
+{CHOICE_TYPE_RULE}
+{CROSS_PAGE_TEXT_RULE}
 {strict_rules}
 
 原文（第 {idx}/{len(chunks)} 段）：
@@ -468,13 +606,13 @@ def _parse_text_chunks(
 {{
   "questions": [
     {{
-      "qtype": "single | fill | short | drawing",
+      "qtype": "single | multi | fill | short | drawing",
       "subject": "{default_subject}",
       "chapter": "",
       "difficulty": 2,
       "prompt": "题干（公式用 $...$，代码用 ```语言 ... ```）",
       "options": ["A. ...", "B. ..."],
-      "answer": "标准答案（单选只写字母；无答案留空）",
+      "answer": "标准答案（单选填单个字母；多选填多个字母如 ABD；无答案留空）",
       "analysis": "解析（无则留空）",
       "rubric": "",
       "image_path": "",
@@ -483,6 +621,8 @@ def _parse_text_chunks(
   ]
 }}
 {JUDGMENT_JSON_RULE}
+{CHOICE_TYPE_RULE}
+{CROSS_PAGE_TEXT_RULE}
 {strict_rules}
 {extra_requirements}{page_rule}
 
@@ -637,11 +777,12 @@ def _parse_exam_pair(
 3. 题干、选项、公式尽量保留原意并用 LaTeX（$...$）；代码用 Markdown 代码块。
 4. 如果某一题在参考答案中找不到对应答案，`answer`、`analysis` 留空。
 5. {JUDGMENT_JSON_RULE}
+{CHOICE_TYPE_RULE}
 6. 严格只输出合法 JSON 对象：
 {{
   "questions": [
     {{
-      "qtype": "single | fill | short | drawing",
+      "qtype": "single | multi | fill | short | drawing",
       "subject": "{default_subject}",
       "chapter": "",
       "difficulty": 2,
@@ -656,6 +797,7 @@ def _parse_exam_pair(
   ]
 }}
 {strict_rules}
+{CROSS_PAGE_TEXT_RULE}
 
 【题目部分】
 {q_part}
@@ -781,7 +923,7 @@ def generate_answer_for_question(
 
 请严格按以下 JSON 格式输出（公式用 LaTeX $...$）：
 {{
-  "answer": "简洁明确的标准答案（单选题仅填单个字母如 A；填空多空用 || 分隔）",
+  "answer": "简洁明确的标准答案（单选填单个字母如 A；多选填多个字母如 ABD；填空多空用 || 分隔）",
   "analysis": "清晰的解题推导过程与关键结论",
   "rubric": "如果是简答或画图题，给出3~5条具体采分点",
   "confidence": "high | medium | low",

@@ -1,6 +1,10 @@
 import unittest
 
-from question_normalizer import normalize_judgment_question
+from question_normalizer import (
+    choice_letters,
+    normalize_judgment_question,
+    normalize_multi_select_question,
+)
 
 
 class JudgmentNormalizerTests(unittest.TestCase):
@@ -55,6 +59,43 @@ class JudgmentNormalizerTests(unittest.TestCase):
         item = {"qtype": "single", "options": [], "answer": "√"}
         self.assertTrue(normalize_judgment_question(item))
         self.assertFalse(normalize_judgment_question(item))
+
+
+class MultiSelectNormalizerTests(unittest.TestCase):
+    def test_single_with_multiple_answer_letters_becomes_multi(self):
+        item = {
+            "qtype": "single",
+            "options": ["A. 甲", "B. 乙", "C. 丙", "D. 丁"],
+            "answer": "ABCD",
+        }
+        self.assertTrue(normalize_multi_select_question(item))
+        self.assertEqual(item["qtype"], "multi")
+        self.assertEqual(item["answer"], "ABCD")
+
+    def test_multi_answer_is_canonicalized(self):
+        item = {"qtype": "multi", "options": ["A. 甲", "B. 乙", "C. 丙"], "answer": "C、A"}
+        self.assertTrue(normalize_multi_select_question(item))
+        self.assertEqual(item["answer"], "AC")
+        self.assertFalse(normalize_multi_select_question(item))
+
+    def test_single_choice_untouched(self):
+        item = {"qtype": "single", "options": ["A. 1", "B. 2"], "answer": "A"}
+        self.assertFalse(normalize_multi_select_question(item))
+        self.assertEqual(item["qtype"], "single")
+
+    def test_true_false_pair_is_not_promoted(self):
+        item = {
+            "qtype": "single",
+            "options": ["A. 对", "B. 错"],
+            "answer": "AB",
+        }
+        self.assertFalse(normalize_multi_select_question(item))
+        self.assertEqual(item["qtype"], "single")
+
+    def test_choice_letters_accepts_common_separators(self):
+        self.assertEqual(choice_letters("B, D、A"), "ABD")
+        self.assertEqual(choice_letters("A.B.C"), "ABC")
+        self.assertEqual(choice_letters("A. 对"), "")
 
 
 if __name__ == "__main__":

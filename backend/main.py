@@ -25,11 +25,13 @@ from ai_service import (
     parse_docx_text_to_questions,
     parse_pdf_text_to_questions,
     parse_page_image_to_questions,
+    parse_page_with_context_to_questions,
     test_connection,
 )
 from db import (
     DRAWINGS_DIR,
     MEDIA_DIR,
+    QUESTION_TYPES,
     UPLOADS_DIR,
     get_conn,
     get_settings,
@@ -51,7 +53,11 @@ from doc_parser import (
     save_upload_file,
     try_convert_word_to_pdf_windows,
 )
-from question_normalizer import normalize_judgment_question
+from question_normalizer import (
+    choice_letters,
+    normalize_judgment_question,
+    normalize_multi_select_question,
+)
 from seed_data import seed_initial_data
 
 FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
@@ -65,6 +71,19 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB upload guard
 _SCANNED_ROOTS: set[Path] = set()
 
 REVIEW_TAG = "待核查"
+_WARNING_PLACEHOLDERS = {
+    "严格模式下发现的疑点；没有则填 []",
+    "严格模式下发现的疑点",
+    "没有疑点",
+    "没有则填 []",
+    "无",
+    "无。",
+    "[]",
+}
+_SOURCE_QUOTE_PLACEHOLDERS = {
+    "原文中对应题目的关键片段（逐字摘录）",
+    "原文中对应题目的关键片段",
+}
 
 
 def _strict_import_meta(
@@ -78,7 +97,10 @@ def _strict_import_meta(
         warnings = [str(w).strip() for w in raw_warnings if str(w).strip()]
     else:
         warnings = []
+    warnings = [w for w in warnings if w not in _WARNING_PLACEHOLDERS]
     source_quote = str(item.get("source_quote") or "").strip()
+    if source_quote in _SOURCE_QUOTE_PLACEHOLDERS:
+        source_quote = ""
     if strict_mode and not source_quote:
         warnings.append("严格模式未返回原文片段，请人工核对题干。")
     raw_tags = item.get("tags")
@@ -245,6 +267,12 @@ def _grade_single(user_ans: str, std_ans: str) -> bool:
     if not ua or not sa:
         return False
     return ua[0] == sa[0]
+
+
+def _grade_multi(user_ans: str, std_ans: str) -> bool:
+    ua = choice_letters(user_ans)
+    sa = choice_letters(std_ans)
+    return bool(ua and sa and ua == sa)
 
 
 def _grade_fill(user_ans: str, std_ans: str) -> bool:
@@ -622,6 +650,7 @@ class ParsePageReq(BaseModel):
     default_subject: str = "电路"
     zoom: float = 2.0
     strict_mode: bool = True
+    context_pages: list[int] = []
 
 
 class ParseDocxReq(BaseModel):
@@ -902,8 +931,8 @@ def get_question(question_id: int):
 
 @app.post("/api/questions")
 def create_question(payload: QuestionCreate):
-    if payload.qtype not in ("single", "fill", "short", "drawing"):
-        raise HTTPException(status_code=400, detail="题型必须是 single/fill/short/drawing")
+    if payload.qtype not in QUESTION_TYPES:
+        raise HTTPException(status_code=400, detail="题型无效")
     ts = now_iso()
     with get_conn() as conn:
         bank = conn.execute("SELECT id FROM banks WHERE id = ?", (payload.bank_id,)).fetchone()
@@ -945,7 +974,7 @@ def update_question(question_id: int, payload: QuestionUpdate):
     updates = payload.model_dump(exclude_none=True)
     if not updates:
         return get_question(question_id)
-    if "qtype" in updates and updates["qtype"] not in ("single", "fill", "short", "drawing"):
+    if "qtype" in updates and updates["qtype"] not in QUESTION_TYPES:
         raise HTTPException(status_code=400, detail="无效题型")
 
     col_map = {
@@ -1067,8 +1096,8 @@ def submit_objective(question_id: int, payload: ObjectiveSubmit):
             raise HTTPException(status_code=404, detail="题目不存在")
         q = row_to_question(row)
 
-    if q["qtype"] not in ("single", "fill"):
-        raise HTTPException(status_code=400, detail="该接口仅用于单选题或填空题")
+    if q["qtype"] not in ("single", "multi", "fill"):
+        raise HTTPException(status_code=400, detail="该接口仅用于选择题或填空题")
 
     std = q["answer"].strip()
     if not std:
@@ -1077,11 +1106,12 @@ def submit_objective(question_id: int, payload: ObjectiveSubmit):
             "message": "该题暂无标准答案，可以点击「AI 生成答案」自动补充。",
         }
 
-    is_correct = (
-        _grade_single(payload.user_answer, std)
-        if q["qtype"] == "single"
-        else _grade_fill(payload.user_answer, std)
-    )
+    if q["qtype"] == "single":
+        is_correct = _grade_single(payload.user_answer, std)
+    elif q["qtype"] == "multi":
+        is_correct = _grade_multi(payload.user_answer, std)
+    else:
+        is_correct = _grade_fill(payload.user_answer, std)
     score = 100.0 if is_correct else 0.0
     ts = now_iso()
 
@@ -1366,21 +1396,79 @@ def parse_pdf_page(payload: ParsePageReq):
     pdf_path = _safe_upload_path(payload.file_token)
     try:
         png_bytes = render_pdf_page(pdf_path, payload.page_number - 1, zoom=payload.zoom)
-        raw_items = parse_page_image_to_questions(
-            png_bytes,
-            default_subject=payload.default_subject,
-            page_number=payload.page_number,
-            strict_mode=payload.strict_mode,
-        )
+        page_count = get_pdf_page_count(pdf_path)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"第 {payload.page_number} 页解析失败：{e}")
 
+    context_candidates = sorted(
+        {
+            int(pno)
+            for pno in payload.context_pages
+            if 1 <= int(pno) <= page_count and int(pno) != payload.page_number
+        }
+    )
+    context_numbers = [
+        pno for pno in context_candidates if pno < payload.page_number
+    ][-1:] + [pno for pno in context_candidates if pno > payload.page_number][:2]
+    context_images: list[tuple[int, bytes]] = []
+    try:
+        for pno in context_numbers:
+            context_images.append(
+                (pno, render_pdf_page(pdf_path, pno - 1, zoom=payload.zoom))
+            )
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"读取后续上下文页失败：{e}")
+
+    try:
+        if context_images:
+            raw_items = parse_page_with_context_to_questions(
+                png_bytes,
+                page_number=payload.page_number,
+                context_pages=context_images,
+                default_subject=payload.default_subject,
+                strict_mode=payload.strict_mode,
+            )
+        else:
+            raw_items = parse_page_image_to_questions(
+                png_bytes,
+                default_subject=payload.default_subject,
+                page_number=payload.page_number,
+                strict_mode=payload.strict_mode,
+            )
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"第 {payload.page_number} 页解析失败：{e}")
+
+    page_images = {payload.page_number: png_bytes, **{pno: b for pno, b in context_images}}
     normalized = []
     for item in raw_items:
+        if context_images:
+            raw_page = item.get("page_number")
+            try:
+                raw_page_int = int(raw_page) if raw_page is not None else 0
+            except (TypeError, ValueError):
+                raw_page_int = 0
+            # A question that starts on a context page will be extracted when
+            # that page is processed; never duplicate it here.
+            if raw_page_int and raw_page_int != payload.page_number:
+                continue
+
         bbox = item.get("diagram_bbox")
-        image_path = crop_normalized_bbox(png_bytes, bbox) if isinstance(bbox, list) else None
+        diagram_page = payload.page_number
+        if context_images:
+            try:
+                candidate_page = int(item.get("diagram_page") or 0)
+            except (TypeError, ValueError):
+                candidate_page = 0
+            if candidate_page in page_images:
+                diagram_page = candidate_page
+        diagram_source = page_images.get(diagram_page, png_bytes)
+        image_path = (
+            crop_normalized_bbox(diagram_source, bbox)
+            if isinstance(bbox, list)
+            else None
+        )
         qtype = str(item.get("qtype", "short")).strip().lower()
-        if qtype not in ("single", "fill", "short", "drawing"):
+        if qtype not in QUESTION_TYPES:
             qtype = "short"
         source_quote, warnings, tags = _strict_import_meta(item, payload.strict_mode)
         normalized_item = {
@@ -1400,8 +1488,13 @@ def parse_pdf_page(payload: ParsePageReq):
             "page_number": payload.page_number,
         }
         normalize_judgment_question(normalized_item)
+        normalize_multi_select_question(normalized_item)
         normalized.append(normalized_item)
-    return {"page_number": payload.page_number, "questions": normalized}
+    return {
+        "page_number": payload.page_number,
+        "context_pages": context_numbers,
+        "questions": normalized,
+    }
 
 
 @app.post("/api/imports/parse-pdf-text")
@@ -1439,7 +1532,7 @@ def parse_pdf_text(payload: ParsePdfTextReq):
         if not isinstance(item, dict):
             continue
         qtype = str(item.get("qtype", "short")).strip().lower()
-        if qtype not in ("single", "fill", "short", "drawing"):
+        if qtype not in QUESTION_TYPES:
             qtype = "short"
         page_number = item.get("page_number")
         try:
@@ -1464,6 +1557,7 @@ def parse_pdf_text(payload: ParsePdfTextReq):
             "page_number": page_number if page_number and page_number > 0 else None,
         }
         normalize_judgment_question(normalized_item)
+        normalize_multi_select_question(normalized_item)
         normalized.append(normalized_item)
     return {
         "questions": normalized,
@@ -1492,7 +1586,7 @@ def parse_docx(payload: ParseDocxReq):
     normalized = []
     for item in raw_items:
         qtype = str(item.get("qtype", "short")).strip().lower()
-        if qtype not in ("single", "fill", "short", "drawing"):
+        if qtype not in QUESTION_TYPES:
             qtype = "short"
         source_quote, warnings, tags = _strict_import_meta(item, payload.strict_mode)
         normalized_item = {
@@ -1511,6 +1605,7 @@ def parse_docx(payload: ParseDocxReq):
             "warnings": warnings,
         }
         normalize_judgment_question(normalized_item)
+        normalize_multi_select_question(normalized_item)
         normalized.append(normalized_item)
     return {
         "questions": normalized,
@@ -1547,12 +1642,13 @@ def commit_import(payload: CommitImportReq):
                 continue
             existing_hashes.add(fp)
             qtype = str(item.get("qtype") or "short").strip().lower()
-            if qtype not in ("single", "fill", "short", "drawing"):
+            if qtype not in QUESTION_TYPES:
                 qtype = "short"
             options = item.get("options") if isinstance(item.get("options"), list) else []
             answer = str(item.get("answer") or "").strip()
             judgment_item = {"qtype": qtype, "options": options, "answer": answer}
             normalize_judgment_question(judgment_item)
+            normalize_multi_select_question(judgment_item)
             qtype = judgment_item["qtype"]
             options = judgment_item.get("options") or []
             answer = judgment_item.get("answer") or ""

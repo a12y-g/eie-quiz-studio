@@ -299,9 +299,16 @@ export const PracticeView: React.FC<Props> = ({
 
   const handleSubmitObjective = async () => {
     if (!q) return
-    const ans = q.qtype === 'single' ? selectedOption : fillText.trim()
+    const isChoice = q.qtype === 'single' || q.qtype === 'multi'
+    const ans = isChoice ? selectedOption : fillText.trim()
     if (!ans) {
-      setError(q.qtype === 'single' ? '请先选择一个选项' : '请先输入填空答案')
+      setError(
+        isChoice
+          ? q.qtype === 'multi'
+            ? '请至少选择一个选项'
+            : '请先选择一个选项'
+          : '请先输入填空答案',
+      )
       return
     }
     setSubmitting(true)
@@ -459,6 +466,15 @@ export const PracticeView: React.FC<Props> = ({
     return m ? m[1].toUpperCase() : String.fromCharCode(65 + i)
   }
 
+  const toggleMultiOption = (letter: string) => {
+    setSelectedOption((prev) => {
+      const selected = new Set(prev.split(''))
+      if (selected.has(letter)) selected.delete(letter)
+      else selected.add(letter)
+      return Array.from(selected).sort().join('')
+    })
+  }
+
   const appealHistory = currentAttempt?.ai_feedback?.appeal_history || []
 
   const questionOverlay = q ? (
@@ -601,6 +617,7 @@ export const PracticeView: React.FC<Props> = ({
           >
             <option value="all">全部题型</option>
             <option value="single">单选题</option>
+            <option value="multi">多选题</option>
             <option value="fill">填空题</option>
             <option value="short">简答 / 计算</option>
             <option value="drawing">画图题</option>
@@ -861,16 +878,29 @@ export const PracticeView: React.FC<Props> = ({
             )}
 
             {/* Inputs */}
-            {q.qtype === 'single' && (
+            {(q.qtype === 'single' || q.qtype === 'multi') && (
               <div className="space-y-2.5 pt-1">
+                {q.qtype === 'multi' && (
+                  <div className="text-xs font-medium text-indigo-700">
+                    多选题：请选择所有正确选项（可多选）
+                  </div>
+                )}
                 {q.options.map((opt, i) => {
                   const letter = optionLetter(opt, i)
-                  const selected = selectedOption === letter
+                  const selected =
+                    q.qtype === 'multi'
+                      ? selectedOption.includes(letter)
+                      : selectedOption === letter
                   return (
                     <button
                       key={i}
                       type="button"
-                      onClick={() => setSelectedOption(letter)}
+                      onClick={() =>
+                        q.qtype === 'multi'
+                          ? toggleMultiOption(letter)
+                          : setSelectedOption(letter)
+                      }
+                      aria-pressed={selected}
                       className={`w-full text-left px-4 py-3 rounded-xl border transition flex items-start gap-3 ${
                         selected
                           ? 'border-blue-500 bg-blue-50/70 text-blue-950 ring-2 ring-blue-500/20'
@@ -878,7 +908,9 @@ export const PracticeView: React.FC<Props> = ({
                       }`}
                     >
                       <span
-                        className={`w-6 h-6 rounded-full text-xs font-semibold flex items-center justify-center shrink-0 mt-0.5 ${
+                        className={`w-6 h-6 ${
+                          q.qtype === 'multi' ? 'rounded-md' : 'rounded-full'
+                        } text-xs font-semibold flex items-center justify-center shrink-0 mt-0.5 ${
                           selected ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600'
                         }`}
                       >
@@ -998,7 +1030,9 @@ export const PracticeView: React.FC<Props> = ({
             {/* Action Bar */}
             <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100">
               <div className="flex flex-wrap items-center gap-2">
-                {q.qtype === 'single' || (q.qtype === 'fill' && !isFillHandwrite) ? (
+                {q.qtype === 'single' ||
+                q.qtype === 'multi' ||
+                (q.qtype === 'fill' && !isFillHandwrite) ? (
                   <button
                     type="button"
                     onClick={handleSubmitObjective}

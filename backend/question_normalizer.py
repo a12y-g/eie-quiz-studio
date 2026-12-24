@@ -1,11 +1,12 @@
 """
 Small post-processing helpers for AI-extracted questions.
 
-The app only stores four qtypes (single / fill / short / drawing), so a
-true/false question must be represented as a single-choice question with
-options ["A. 对", "B. 错"].  AI models sometimes keep the √/× answer but leave
-options empty (or put √/× in the answer field while options already exist).
-This module normalises those cases without inventing any question content.
+The app stores single, multi, fill, short and drawing questions. A true/false
+question is represented as a single-choice question with options
+["A. 对", "B. 错"]. AI models sometimes keep the √/× answer but leave options
+empty (or put √/× in the answer field while options already exist). They also
+sometimes return a multi-select question as single. This module normalises
+those cases without inventing any question content.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ _FALSE_TOKENS = {
 
 _LABEL_PAREN_RE = re.compile(r"^\s*[（(]\s*([A-Fa-f])\s*[)）]\s*[.、．:：]?\s*")
 _LABEL_PUNCT_RE = re.compile(r"^\s*([A-Fa-f])\s*[.、．)）:：]\s*")
+_CHOICE_SEPARATORS_RE = re.compile(r"[\s,，、;；/|.．]+")
 
 
 def truth_value(value: Any) -> Optional[bool]:
@@ -56,6 +58,54 @@ def option_letter(option: Any, index: int) -> str:
     if m:
         return m.group(1).upper()
     return chr(65 + index) if 0 <= index < 26 else str(index + 1)
+
+
+def choice_letters(value: Any) -> str:
+    """Return sorted unique option letters for a choice answer, else ''."""
+    text = _CHOICE_SEPARATORS_RE.sub("", str(value or "").strip())
+    if not text or not re.fullmatch(r"[A-Fa-f]+", text):
+        return ""
+    return "".join(sorted({ch.upper() for ch in text}))
+
+
+def _looks_like_truth_pair(options: list[str]) -> bool:
+    if len(options) < 2:
+        return False
+    values = [truth_value(strip_choice_label(o)) for o in options]
+    return all(v is not None for v in values) and len(set(values)) > 1
+
+
+def normalize_multi_select_question(question: dict[str, Any]) -> bool:
+    """
+    Promote a mis-labelled single-choice question with multiple answer letters
+    to ``multi`` and canonicalise multi-select answers (e.g. "B,D,A" -> "ABD").
+    """
+    if not isinstance(question, dict):
+        return False
+
+    qtype = str(question.get("qtype") or "").strip().lower()
+    raw_options = question.get("options")
+    options = [str(o).strip() for o in raw_options] if isinstance(raw_options, list) else []
+    options = [o for o in options if o]
+    answer_raw = str(question.get("answer") or "").strip()
+    letters = choice_letters(answer_raw)
+
+    changed = False
+    if (
+        qtype == "single"
+        and len(letters) > 1
+        and len(options) >= 2
+        and not _looks_like_truth_pair(options)
+    ):
+        question["qtype"] = "multi"
+        qtype = "multi"
+        changed = True
+
+    if qtype == "multi" and letters and answer_raw != letters:
+        question["answer"] = letters
+        changed = True
+
+    return changed
 
 
 def normalize_judgment_question(question: dict[str, Any]) -> bool:

@@ -202,12 +202,16 @@ export const api = {
     default_subject: string
     zoom?: number
     strict_mode?: boolean
+    context_pages?: number[]
   }) =>
-    req<{ page_number: number; questions: DraftImportQuestion[] }>('/api/imports/parse-page', {
+    req<{ page_number: number; context_pages?: number[]; questions: DraftImportQuestion[] }>(
+      '/api/imports/parse-page',
+      {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    }),
+      },
+    ),
 
   parsePdfText: (payload: {
     file_token: string

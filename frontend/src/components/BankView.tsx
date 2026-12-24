@@ -83,7 +83,7 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
       difficulty: 2,
       prompt: qForm.prompt,
       options:
-        qForm.qtype === 'single'
+        qForm.qtype === 'single' || qForm.qtype === 'multi'
           ? qForm.optionsText.split('\n').map((s) => s.trim()).filter(Boolean)
           : [],
       answer: qForm.answer,
@@ -254,9 +254,10 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
             placeholder="输入题干（支持 LaTeX 如 $U_o = -\\frac{R_f}{R_1} U_i$）"
             className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
           />
-          {qForm.qtype === 'single' && (
+          {(qForm.qtype === 'single' || qForm.qtype === 'multi') && (
             <textarea
               rows={4}
+              placeholder="每行一个选项，例如：A. ...（多选题答案请填多个字母，如 ABD）"
               value={qForm.optionsText}
               onChange={(e) => setQForm({ ...qForm, optionsText: e.target.value })}
               className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
@@ -267,7 +268,11 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
               type="text"
               value={qForm.answer}
               onChange={(e) => setQForm({ ...qForm, answer: e.target.value })}
-              placeholder="标准答案（可留空，后续用 AI 生成）"
+              placeholder={
+                qForm.qtype === 'multi'
+                  ? '多选题标准答案，填多个字母如 ABD（可留空）'
+                  : '标准答案（可留空，后续用 AI 生成）'
+              }
               className="px-3 py-2 rounded-xl border border-slate-300 text-sm"
             />
             <input

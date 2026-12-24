@@ -1,4 +1,4 @@
-export type QuestionType = 'single' | 'fill' | 'short' | 'drawing'
+export type QuestionType = 'single' | 'multi' | 'fill' | 'short' | 'drawing'
 
 export interface Bank {
   id: number
@@ -226,6 +226,7 @@ export interface DefaultFolderInfo {
 
 export const QTYPE_LABEL: Record<QuestionType, string> = {
   single: '单选题',
+  multi: '多选题',
   fill: '填空题',
   short: '简答 / 计算',
   drawing: '画图题',
@@ -233,6 +234,7 @@ export const QTYPE_LABEL: Record<QuestionType, string> = {
 
 export const QTYPE_COLOR: Record<QuestionType, string> = {
   single: 'bg-blue-50 text-blue-700 border-blue-200',
+  multi: 'bg-indigo-50 text-indigo-700 border-indigo-200',
   fill: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   short: 'bg-amber-50 text-amber-800 border-amber-200',
   drawing: 'bg-violet-50 text-violet-700 border-violet-200',
