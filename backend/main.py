@@ -13,11 +13,13 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from PIL import Image
 from pydantic import BaseModel
 
 from bank_detector import SUPPORTED_EXTS as SCANNABLE_EXTS
 from bank_detector import scan_folder as scan_question_folder
 from ai_service import (
+    ModelOutputTooLong,
     appeal_regrade_submission,
     generate_answer_for_question,
     grade_subjective_submission,
@@ -1402,6 +1404,51 @@ def register_local_file(payload: RegisterLocalReq):
     return _inspect_saved_file(saved, src.name)
 
 
+def _find_page_split_row(image: Image.Image, top: int, bottom: int) -> int:
+    """Pick a horizontal split near the middle, preferring a blank row gap."""
+    height = bottom - top
+    if height < 200:
+        return (top + bottom) // 2
+    gray = image.convert("L").crop((0, top, image.width, bottom))
+    # Collapse each row to one value.  Light rows are whitespace between blocks.
+    strip = gray.resize((1, height), Image.Resampling.BOX)
+    values = list(strip.getdata())
+    gaps: list[tuple[int, int]] = []
+    start: Optional[int] = None
+    for i, value in enumerate(values):
+        white = value >= 245
+        if white and start is None:
+            start = i
+        elif not white and start is not None:
+            gaps.append((start, i))
+            start = None
+    if start is not None:
+        gaps.append((start, height))
+
+    middle = height / 2
+    candidates: list[tuple[int, float, int, int]] = []
+    for a, b in gaps:
+        gap_len = b - a
+        center = (a + b) / 2
+        if gap_len >= 4 and height * 0.2 <= center <= height * 0.8:
+            candidates.append((gap_len, abs(center - middle), a, b))
+    if candidates:
+        _, _, a, b = max(candidates, key=lambda item: (item[0], -item[1]))
+        return top + (a + b) // 2
+
+    # No clean white gap: split at the lightest row in the central area.
+    lo = int(height * 0.2)
+    hi = max(lo + 1, int(height * 0.8))
+    best = min(range(lo, hi), key=lambda i: values[i])
+    return top + best
+
+
+def _crop_image_bytes(image: Image.Image, y0: int, y1: int) -> bytes:
+    buf = io.BytesIO()
+    image.crop((0, y0, image.width, y1)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
 @app.post("/api/imports/parse-page")
 def parse_pdf_page(payload: ParsePageReq):
     pdf_path = _safe_upload_path(payload.file_token)
@@ -1430,22 +1477,80 @@ def parse_pdf_page(payload: ParsePageReq):
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"读取后续上下文页失败：{e}")
 
+    page_image = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+    page_height = page_image.height
+
+    def parse_vision_region(y0: int, y1: int, depth: int) -> list[dict[str, Any]]:
+        full_page = y0 == 0 and y1 == page_height
+        region_bytes = png_bytes if full_page else _crop_image_bytes(page_image, y0, y1)
+        part_note = (
+            ""
+            if full_page
+            else (
+                f"（本图是第 {payload.page_number} 页的一部分，只提取起始于本图的题目，"
+                "本页其他部分会单独解析；不要猜测图外内容）"
+            )
+        )
+        try:
+            if full_page and not context_images:
+                items = parse_page_image_to_questions(
+                    region_bytes,
+                    default_subject=payload.default_subject,
+                    page_number=payload.page_number,
+                    strict_mode=payload.strict_mode,
+                )
+            else:
+                items = parse_page_with_context_to_questions(
+                    region_bytes,
+                    page_number=payload.page_number,
+                    context_pages=context_images,
+                    default_subject=payload.default_subject,
+                    strict_mode=payload.strict_mode,
+                    part_note=part_note,
+                )
+        except ModelOutputTooLong:
+            if depth >= 4 or y1 - y0 < 300:
+                raise
+            split = _find_page_split_row(page_image, y0, y1)
+            if split <= y0 or split >= y1:
+                split = (y0 + y1) // 2
+            return parse_vision_region(y0, split, depth + 1) + parse_vision_region(
+                split, y1, depth + 1
+            )
+
+        if not full_page:
+            # The model's diagram coordinates are relative to the crop; map
+            # them back to the full page so diagram cropping stays correct.
+            for item in items:
+                raw_diagram_page = item.get("diagram_page")
+                try:
+                    diagram_page = (
+                        int(raw_diagram_page)
+                        if raw_diagram_page is not None
+                        else payload.page_number
+                    )
+                except (TypeError, ValueError):
+                    diagram_page = payload.page_number
+                bbox = item.get("diagram_bbox")
+                if (
+                    diagram_page == payload.page_number
+                    and isinstance(bbox, list)
+                    and len(bbox) == 4
+                ):
+                    try:
+                        ymin = (
+                            y0 + (float(bbox[0]) / 1000.0) * (y1 - y0)
+                        ) / page_height * 1000.0
+                        ymax = (
+                            y0 + (float(bbox[2]) / 1000.0) * (y1 - y0)
+                        ) / page_height * 1000.0
+                        item["diagram_bbox"] = [ymin, bbox[1], ymax, bbox[3]]
+                    except (TypeError, ValueError, IndexError):
+                        pass
+        return items
+
     try:
-        if context_images:
-            raw_items = parse_page_with_context_to_questions(
-                png_bytes,
-                page_number=payload.page_number,
-                context_pages=context_images,
-                default_subject=payload.default_subject,
-                strict_mode=payload.strict_mode,
-            )
-        else:
-            raw_items = parse_page_image_to_questions(
-                png_bytes,
-                default_subject=payload.default_subject,
-                page_number=payload.page_number,
-                strict_mode=payload.strict_mode,
-            )
+        raw_items = parse_vision_region(0, page_height, 0)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"第 {payload.page_number} 页解析失败：{e}")
 

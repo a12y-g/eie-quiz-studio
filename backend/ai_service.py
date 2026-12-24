@@ -47,6 +47,11 @@ CROSS_PAGE_TEXT_RULE = (
 # qwen3-vl-flash supports up to 32K output tokens. The old 8K ceiling
 # truncated dense pages in the middle of the JSON array.
 VISION_MAX_TOKENS = 32768
+TEXT_MAX_TOKENS = 32768
+
+
+class ModelOutputTooLong(ValueError):
+    """The model stopped because its completion budget was exhausted."""
 
 
 def _strict_prompt_parts(strict_mode: bool) -> tuple[str, str]:
@@ -333,7 +338,7 @@ def parse_page_image_to_questions(
     raw = resp.choices[0].message.content or "{}"
     finish_reason = getattr(resp.choices[0], "finish_reason", None)
     if finish_reason == "length":
-        raise ValueError(
+        raise ModelOutputTooLong(
             "模型输出达到长度上限，JSON 被截断。请把解析页码拆小一些后重试。"
         )
     parsed = _extract_json_block(raw)
@@ -353,6 +358,7 @@ def parse_page_with_context_to_questions(
     default_subject: str = "电路",
     model_override: Optional[str] = None,
     strict_mode: bool = True,
+    part_note: str = "",
 ) -> list[dict[str, Any]]:
     """Extract questions starting on one page, using adjacent pages for context."""
     client, settings = _build_client()
@@ -385,7 +391,7 @@ def parse_page_with_context_to_questions(
 
     strict_fields, strict_rules = _strict_prompt_parts(strict_mode)
 
-    user_prompt = f"""这是试卷/题库中连续的几页。当前要提取的是第 {page_number} 页；上一页上下文：{prev_label}；后续上下文页：{next_label}。
+    user_prompt = f"""这是试卷/题库中连续的几页。当前要提取的是第 {page_number} 页{part_note}；上一页上下文：{prev_label}；后续上下文页：{next_label}。
 请只提取**起始页为第 {page_number} 页**的题目，输出如下 JSON 格式：
 {{
   "questions": [
@@ -454,7 +460,7 @@ def parse_page_with_context_to_questions(
     raw = resp.choices[0].message.content or "{}"
     finish_reason = getattr(resp.choices[0], "finish_reason", None)
     if finish_reason == "length":
-        raise ValueError(
+        raise ModelOutputTooLong(
             "模型输出达到长度上限，JSON 被截断。请把解析页码拆小一些后重试。"
         )
     parsed = _extract_json_block(raw)
@@ -556,7 +562,7 @@ def _request_questions_json(
     system_prompt: str,
     user_prompt: str,
     *,
-    max_tokens: int = 8192,
+    max_tokens: int = TEXT_MAX_TOKENS,
 ) -> list[dict[str, Any]]:
     resp = _create_chat_completion(
         client,
@@ -572,7 +578,7 @@ def _request_questions_json(
     raw = resp.choices[0].message.content or "{}"
     finish_reason = getattr(resp.choices[0], "finish_reason", None)
     if finish_reason == "length":
-        raise ValueError(
+        raise ModelOutputTooLong(
             "模型输出达到长度上限，JSON 被截断。请缩小解析页码范围后重试。"
         )
     parsed = _extract_json_block(raw)
@@ -585,6 +591,30 @@ def _request_questions_json(
     return items if isinstance(items, list) else []
 
 
+_QUESTION_BOUNDARY_RE = re.compile(
+    r"\n(?=\s*(?:\d+[.．、)]|[一二三四五六七八九十]+[、.．]))"
+)
+
+
+def _split_text_piece(text: str) -> tuple[str, str]:
+    """Split an overlong text piece preferably at a question boundary."""
+    value = text or ""
+    if len(value) < 160:
+        return "", ""
+    midpoint = len(value) // 2
+    boundaries = [m.start() for m in _QUESTION_BOUNDARY_RE.finditer(value)]
+    cut = min(boundaries, key=lambda p: abs(p - midpoint)) if boundaries else -1
+    if cut <= 0:
+        cut = value.rfind("\n", 0, midpoint)
+    if cut <= 0:
+        cut = midpoint
+    left = value[:cut].rstrip()
+    right = value[cut:].lstrip()
+    if not left or not right:
+        left, right = value[:midpoint], value[midpoint:]
+    return left, right
+
+
 def _parse_text_chunks(
     text: str,
     default_subject: str,
@@ -594,11 +624,12 @@ def _parse_text_chunks(
     include_page_number: bool = True,
     extra_requirements: str = "",
     strict_mode: bool = True,
+    chunk_limit: int = 12000,
 ) -> tuple[list[dict[str, Any]], int]:
     """Text-only fallback for PDFs whose text layer is good enough."""
     client, settings = _build_client()
     model = (model_override or settings.get("text_model") or "deepseek-v4.1-flash").strip()
-    chunks = chunk_text(text, max_chars=12000)
+    chunks = chunk_text(text, max_chars=max(1000, chunk_limit))
     if not chunks:
         return [], 0
 
@@ -615,9 +646,9 @@ def _parse_text_chunks(
     )
     strict_fields, strict_rules = _strict_prompt_parts(strict_mode)
 
-    prompts: list[str] = []
+    tasks: list[tuple[str, str]] = []
     for idx, part in enumerate(chunks, start=1):
-        prompts.append(f"""默认学科：{default_subject}（第 {idx}/{len(chunks)} 段）
+        prompt = f"""默认学科：{default_subject}（第 {idx}/{len(chunks)} 段）
 请将下方文本提取为题目 JSON（只提取本段中出现的题目，不要遗漏）：
 {{
   "questions": [
@@ -644,21 +675,58 @@ def _parse_text_chunks(
 
 原文（第 {idx}/{len(chunks)} 段）：
 {part}
-""")
+"""
+        tasks.append((part, prompt))
 
-    def _run(prompt: str) -> list[dict[str, Any]]:
+    def _run(
+        part: str,
+        prompt: str,
+        call_client: OpenAI,
+        call_settings: dict[str, str],
+        call_model: str,
+    ) -> list[dict[str, Any]]:
         return _request_questions_json(
-            client,
-            model,
-            settings,
+            call_client,
+            call_model,
+            call_settings,
             system_prompt,
             prompt,
         )
 
-    if len(prompts) == 1:
-        results = [_run(prompts[0])]
+    def _run_or_split(
+        part: str,
+        prompt: str,
+        call_client: OpenAI,
+        call_settings: dict[str, str],
+        call_model: str,
+    ) -> list[dict[str, Any]]:
+        try:
+            return _run(part, prompt, call_client, call_settings, call_model)
+        except ModelOutputTooLong:
+            left, right = _split_text_piece(part)
+            if not left or not right:
+                raise
+            items: list[dict[str, Any]] = []
+            for piece in (left, right):
+                sub_items, _ = _parse_text_chunks(
+                    piece,
+                    default_subject,
+                    model_override=model_override,
+                    source_label=source_label,
+                    include_page_number=include_page_number,
+                    extra_requirements=extra_requirements,
+                    strict_mode=strict_mode,
+                    chunk_limit=max(1000, len(piece)),
+                )
+                items.extend(sub_items)
+            return items
+
+    if len(tasks) == 1:
+        part, prompt = tasks[0]
+        results = [_run_or_split(part, prompt, client, settings, model)]
     else:
-        def _run_isolated(prompt: str) -> list[dict[str, Any]]:
+        def _run_isolated(task: tuple[str, str]) -> list[dict[str, Any]]:
+            part, prompt = task
             # Each concurrent chunk gets its own HTTP client.  SQLite settings
             # are read per call, which is cheap for this local tool.
             own_client, own_settings = _build_client()
@@ -667,16 +735,16 @@ def _parse_text_chunks(
                 or own_settings.get("text_model")
                 or "deepseek-v4.1-flash"
             ).strip()
-            return _request_questions_json(
-                own_client,
-                own_model,
-                own_settings,
-                system_prompt,
+            return _run_or_split(
+                part,
                 prompt,
+                own_client,
+                own_settings,
+                own_model,
             )
 
-        with ThreadPoolExecutor(max_workers=min(4, len(prompts))) as executor:
-            results = list(executor.map(_run_isolated, prompts))
+        with ThreadPoolExecutor(max_workers=min(4, len(tasks))) as executor:
+            results = list(executor.map(_run_isolated, tasks))
     all_items: list[dict[str, Any]] = []
     for items in results:
         all_items.extend(items)
@@ -821,15 +889,31 @@ def _parse_exam_pair(
 【参考答案/解析部分】
 {a_part if a_part else "（未提供）"}
 """
-        all_items.extend(
-            _request_questions_json(
-                client,
-                model,
-                settings,
-                system_prompt,
-                user_prompt,
+        try:
+            all_items.extend(
+                _request_questions_json(
+                    client,
+                    model,
+                    settings,
+                    system_prompt,
+                    user_prompt,
+                )
             )
-        )
+        except ModelOutputTooLong:
+            left, right = _split_text_piece(q_part)
+            if not left or not right:
+                raise
+            for sub_question in (left, right):
+                all_items.extend(
+                    _parse_exam_pair(
+                        sub_question,
+                        a_part,
+                        default_subject,
+                        label=label,
+                        model_override=model_override,
+                        strict_mode=strict_mode,
+                    )
+                )
     return all_items
 
 
