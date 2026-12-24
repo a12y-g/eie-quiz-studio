@@ -123,6 +123,8 @@ export interface DraftImportQuestion {
   tags: string[]
   page_number?: number
   source_file?: string
+  source_quote?: string
+  warnings?: string[]
 }
 
 export type ImportInspectMode = 'pdf_vision' | 'docx_text' | 'json_direct' | 'zip_backup'

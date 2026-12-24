@@ -64,6 +64,34 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB upload guard
 # the local helper API cannot be pointed at arbitrary files on the machine.
 _SCANNED_ROOTS: set[Path] = set()
 
+REVIEW_TAG = "待核查"
+
+
+def _strict_import_meta(
+    item: dict[str, Any], strict_mode: bool
+) -> tuple[str, list[str], list[str]]:
+    """Collect strict-mode provenance and auto-flag questions with warnings."""
+    raw_warnings = item.get("warnings")
+    if isinstance(raw_warnings, str):
+        warnings = [raw_warnings.strip()] if raw_warnings.strip() else []
+    elif isinstance(raw_warnings, list):
+        warnings = [str(w).strip() for w in raw_warnings if str(w).strip()]
+    else:
+        warnings = []
+    source_quote = str(item.get("source_quote") or "").strip()
+    if strict_mode and not source_quote:
+        warnings.append("严格模式未返回原文片段，请人工核对题干。")
+    raw_tags = item.get("tags")
+    tags = (
+        [str(t).strip() for t in raw_tags if str(t).strip()]
+        if isinstance(raw_tags, list)
+        else []
+    )
+    if warnings and REVIEW_TAG not in tags:
+        tags.append(REVIEW_TAG)
+    return source_quote, warnings, tags
+
+
 init_db()
 seed_initial_data()
 cleanup_stale_uploads(max_age_hours=24.0)
@@ -593,11 +621,13 @@ class ParsePageReq(BaseModel):
     page_number: int  # 1-based
     default_subject: str = "电路"
     zoom: float = 2.0
+    strict_mode: bool = True
 
 
 class ParseDocxReq(BaseModel):
     file_token: str
     default_subject: str = "电路"
+    strict_mode: bool = True
 
 
 class ParsePdfTextReq(BaseModel):
@@ -605,6 +635,7 @@ class ParsePdfTextReq(BaseModel):
     start_page: int = 1
     end_page: Optional[int] = None
     default_subject: str = "电路"
+    strict_mode: bool = True
 
 
 class CommitImportReq(BaseModel):
@@ -1339,6 +1370,7 @@ def parse_pdf_page(payload: ParsePageReq):
             png_bytes,
             default_subject=payload.default_subject,
             page_number=payload.page_number,
+            strict_mode=payload.strict_mode,
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"第 {payload.page_number} 页解析失败：{e}")
@@ -1350,6 +1382,7 @@ def parse_pdf_page(payload: ParsePageReq):
         qtype = str(item.get("qtype", "short")).strip().lower()
         if qtype not in ("single", "fill", "short", "drawing"):
             qtype = "short"
+        source_quote, warnings, tags = _strict_import_meta(item, payload.strict_mode)
         normalized_item = {
             "qtype": qtype,
             "subject": str(item.get("subject") or payload.default_subject).strip(),
@@ -1361,7 +1394,9 @@ def parse_pdf_page(payload: ParsePageReq):
             "analysis": str(item.get("analysis") or "").strip(),
             "rubric": str(item.get("rubric") or "").strip(),
             "image_path": image_path or "",
-            "tags": item.get("tags") if isinstance(item.get("tags"), list) else [],
+            "tags": tags,
+            "source_quote": source_quote,
+            "warnings": warnings,
             "page_number": payload.page_number,
         }
         normalize_judgment_question(normalized_item)
@@ -1394,6 +1429,7 @@ def parse_pdf_text(payload: ParsePdfTextReq):
         raw_items, meta = parse_pdf_text_to_questions(
             text,
             default_subject=payload.default_subject,
+            strict_mode=payload.strict_mode,
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"快速文本解析失败：{e}")
@@ -1410,6 +1446,7 @@ def parse_pdf_text(payload: ParsePdfTextReq):
             page_number = int(page_number) if page_number is not None else None
         except (TypeError, ValueError):
             page_number = None
+        source_quote, warnings, tags = _strict_import_meta(item, payload.strict_mode)
         normalized_item = {
             "qtype": qtype,
             "subject": str(item.get("subject") or payload.default_subject).strip(),
@@ -1421,7 +1458,9 @@ def parse_pdf_text(payload: ParsePdfTextReq):
             "analysis": str(item.get("analysis") or "").strip(),
             "rubric": str(item.get("rubric") or "").strip(),
             "image_path": str(item.get("image_path") or "").strip(),
-            "tags": item.get("tags") if isinstance(item.get("tags"), list) else [],
+            "tags": tags,
+            "source_quote": source_quote,
+            "warnings": warnings,
             "page_number": page_number if page_number and page_number > 0 else None,
         }
         normalize_judgment_question(normalized_item)
@@ -1445,6 +1484,7 @@ def parse_docx(payload: ParseDocxReq):
             blocks["text"],
             blocks["images"],
             default_subject=payload.default_subject,
+            strict_mode=payload.strict_mode,
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Word 文档解析失败：{e}")
@@ -1454,6 +1494,7 @@ def parse_docx(payload: ParseDocxReq):
         qtype = str(item.get("qtype", "short")).strip().lower()
         if qtype not in ("single", "fill", "short", "drawing"):
             qtype = "short"
+        source_quote, warnings, tags = _strict_import_meta(item, payload.strict_mode)
         normalized_item = {
             "qtype": qtype,
             "subject": str(item.get("subject") or payload.default_subject).strip(),
@@ -1465,7 +1506,9 @@ def parse_docx(payload: ParseDocxReq):
             "analysis": str(item.get("analysis") or "").strip(),
             "rubric": str(item.get("rubric") or "").strip(),
             "image_path": str(item.get("image_path") or "").strip(),
-            "tags": item.get("tags") if isinstance(item.get("tags"), list) else [],
+            "tags": tags,
+            "source_quote": source_quote,
+            "warnings": warnings,
         }
         normalize_judgment_question(normalized_item)
         normalized.append(normalized_item)
@@ -1513,7 +1556,7 @@ def commit_import(payload: CommitImportReq):
             qtype = judgment_item["qtype"]
             options = judgment_item.get("options") or []
             answer = judgment_item.get("answer") or ""
-            tags = item.get("tags") if isinstance(item.get("tags"), list) else []
+            _, _, tags = _strict_import_meta(item, False)
             conn.execute(
                 """
                 INSERT INTO questions (

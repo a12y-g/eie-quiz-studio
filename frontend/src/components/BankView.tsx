@@ -338,6 +338,11 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
                   </span>
                   <span className="text-xs px-2 py-0.5 rounded bg-slate-100 text-slate-700">{q.subject}</span>
                   {q.chapter && <span className="text-xs text-slate-400">{q.chapter}</span>}
+                  {q.tags?.includes('待核查') && (
+                    <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                      待核查
+                    </span>
+                  )}
                   {(q.wrong_count || 0) > 0 && (
                     <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 tabular-nums">
                       错过 {q.wrong_count} 次{(q.attempt_count || 0) > 0 ? ` / 共 ${q.attempt_count} 次` : ''}

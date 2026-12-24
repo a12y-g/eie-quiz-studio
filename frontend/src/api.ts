@@ -201,6 +201,7 @@ export const api = {
     page_number: number
     default_subject: string
     zoom?: number
+    strict_mode?: boolean
   }) =>
     req<{ page_number: number; questions: DraftImportQuestion[] }>('/api/imports/parse-page', {
       method: 'POST',
@@ -213,6 +214,7 @@ export const api = {
     start_page: number
     end_page: number
     default_subject: string
+    strict_mode?: boolean
   }) =>
     req<PdfTextParseResult>('/api/imports/parse-pdf-text', {
       method: 'POST',
@@ -220,7 +222,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  parseDocx: (payload: { file_token: string; default_subject: string }) =>
+  parseDocx: (payload: { file_token: string; default_subject: string; strict_mode?: boolean }) =>
     req<{ questions: DraftImportQuestion[]; chunk_count?: number; total_chars?: number }>('/api/imports/parse-docx', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

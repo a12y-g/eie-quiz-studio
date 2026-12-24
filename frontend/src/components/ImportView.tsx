@@ -119,6 +119,8 @@ function jsonQuestionToDraft(
     image_path: q?.image_path || '',
     tags: Array.isArray(q?.tags) ? q.tags : [],
     source_file: q?.source_file || sourceFile,
+    source_quote: q?.source_quote || '',
+    warnings: Array.isArray(q?.warnings) ? q.warnings : [],
   }
 }
 
@@ -133,6 +135,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
   const [endPage, setEndPage] = useState(1)
   const [restoreAttempts, setRestoreAttempts] = useState(true)
   const [pdfParseMode, setPdfParseMode] = useState<'vision' | 'text'>('vision')
+  const [strictMode, setStrictMode] = useState<boolean>(true)
 
   const [busy, setBusy] = useState(false)
   const [progressText, setProgressText] = useState('')
@@ -354,6 +357,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
           start_page: s,
           end_page: e,
           default_subject: defaultSubject,
+          strict_mode: strictMode,
         })
         const withSource = res.questions.map((q) => ({
           ...q,
@@ -375,6 +379,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
             file_token: inspectInfo.file_token,
             page_number: p,
             default_subject: defaultSubject,
+            strict_mode: strictMode,
           })
           const withSource = res.questions.map((q) => ({
             ...q,
@@ -392,6 +397,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
         const res = await api.parseDocx({
           file_token: inspectInfo.file_token,
           default_subject: defaultSubject,
+          strict_mode: strictMode,
         })
         const withSource = res.questions.map((q) => ({
           ...q,
@@ -460,6 +466,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
               start_page: s,
               end_page: e,
               default_subject: cfg.subject,
+              strict_mode: strictMode,
             })
             const withSource = res.questions.map((q) => ({
               ...q,
@@ -477,6 +484,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                 file_token: info.file_token,
                 page_number: p,
                 default_subject: cfg.subject,
+                strict_mode: strictMode,
               })
               const withSource = res.questions.map((q) => ({
                 ...q,
@@ -491,6 +499,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
           const res = await api.parseDocx({
             file_token: info.file_token,
             default_subject: cfg.subject,
+            strict_mode: strictMode,
           })
           const withSource = res.questions.map((q) => ({
             ...q,
@@ -916,6 +925,18 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                       {scanResult.skipped_files} 个
                     </span>
                   )}
+                  <label
+                    className="inline-flex items-center gap-1.5 text-xs text-slate-600"
+                    title="禁止改写题干或补全缺失条件，要求返回原文片段和疑点；疑点题会自动标为待核查。会略增输出 Token。"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={strictMode}
+                      onChange={(e) => setStrictMode(e.target.checked)}
+                      className="accent-emerald-600"
+                    />
+                    严格提取
+                  </label>
                 </div>
                 <button
                   type="button"
@@ -1052,6 +1073,24 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                       : `（共 ${inspectInfo.page_count} 页，建议一次 3~5 页以方便校对）`}
                   </span>
                 </div>
+              )}
+
+              {(inspectInfo.mode === 'pdf_vision' || inspectInfo.mode === 'docx_text') && (
+                <label
+                  className="inline-flex items-center gap-1.5 text-sm text-slate-700"
+                  title="禁止改写题干或补全缺失条件，要求返回原文片段和疑点；疑点题会自动标为待核查。会略增输出 Token。"
+                >
+                  <input
+                    type="checkbox"
+                    checked={strictMode}
+                    onChange={(e) => setStrictMode(e.target.checked)}
+                    className="accent-emerald-600"
+                  />
+                  严格提取
+                  <span className="text-[11px] text-slate-400">
+                    （禁止改写/补条件，略增输出 Token）
+                  </span>
+                </label>
               )}
 
               {(inspectInfo.mode === 'pdf_vision' || inspectInfo.mode === 'docx_text') && (
@@ -1229,6 +1268,26 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
             </div>
           )}
 
+          <details className="rounded-xl border border-sky-200 bg-sky-50/70 px-4 py-3 text-xs text-sky-900">
+            <summary className="cursor-pointer select-none font-medium">
+              题目可能有误？查看零成本核对方法
+            </summary>
+            <ol className="mt-2 list-decimal space-y-1 pl-5 leading-relaxed">
+              <li>
+                打开原 PDF 的对应页码，以「原文片段」和页码为准核对题干、答案、解析；不要只看 AI 给出的答案是否自洽。
+              </li>
+              <li>
+                重点检查：缺少必要条件（例如积分路径 C 未定义）、多出或缺少因子（例如 1/(2πi)）、系数/指数/符号变化、答案与解析不一致。
+              </li>
+              <li>
+                发现疑点时直接在草稿里修改，或保留「待核查」标签；这一步不需要再调用 AI，也不消耗 Token。
+              </li>
+              <li>
+                数学上拿不准时，用教材答案、手算或本地计算工具核对；AI 结果只作辅助，不作为最终依据。
+              </li>
+            </ol>
+          </details>
+
           {drafts.map((d, idx) => (
             <div key={idx} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1242,6 +1301,11 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                   {d.source_file && (
                     <span className="text-[11px] px-2 py-0.5 rounded bg-slate-50 text-slate-500 border border-slate-200 max-w-[260px] truncate" title={d.source_file}>
                       来源：{d.source_file}
+                    </span>
+                  )}
+                  {d.tags?.includes('待核查') && (
+                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 font-medium">
+                      待核查
                     </span>
                   )}
                   <select
@@ -1276,6 +1340,22 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                 </button>
               </div>
 
+              {(d.warnings?.length || 0) > 0 && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                  <div className="font-semibold mb-1 flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5" />
+                    严格提取提示
+                  </div>
+                  <ul className="list-disc pl-4 space-y-1">
+                    {d.warnings!.map((w, i) => (
+                      <li key={i} className="break-words">
+                        {w}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
               {d.image_path && (
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-2 flex items-center gap-3">
                   <img src={d.image_path} alt="裁剪配图" className="max-h-32 object-contain rounded" />
@@ -1298,6 +1378,17 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                   className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20"
                 />
               </div>
+
+              {d.source_quote && (
+                <details className="rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2 text-sm">
+                  <summary className="cursor-pointer select-none text-xs font-medium text-slate-500">
+                    原文片段（严格模式，点击展开核对）
+                  </summary>
+                  <div className="mt-2 whitespace-pre-wrap break-words text-xs text-slate-600">
+                    {d.source_quote}
+                  </div>
+                </details>
+              )}
 
               {d.qtype === 'single' && (
                 <div>

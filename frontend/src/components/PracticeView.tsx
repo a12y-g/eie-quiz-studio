@@ -1,13 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
+  Bookmark,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Edit3,
   Eye,
+  Flag,
+  Keyboard,
   Loader2,
   MessageSquare,
+  PenLine,
   Save,
   Send,
   Sparkles,
@@ -25,6 +29,11 @@ import {
 } from '../types'
 import { DrawingCanvas, type DrawingCanvasHandle } from './DrawingCanvas'
 import { MarkdownMath } from './MarkdownMath'
+import {
+  readPracticeBookmark,
+  writePracticeBookmark,
+  type PracticeBookmark,
+} from '../practiceBookmark'
 
 interface Props {
   banks: Bank[]
@@ -41,7 +50,10 @@ const APPEAL_STARTERS = [
   '有下标或符号识别错了：',
   '电路连线/箭头方向看错了：',
   '我写的负号或角落答案漏看了：',
+  '手写公式或符号识别错了：',
 ]
+
+const REVIEW_TAG = '待核查'
 
 export const PracticeView: React.FC<Props> = ({
   banks,
@@ -50,16 +62,28 @@ export const PracticeView: React.FC<Props> = ({
   onStatsChange,
   onNeedSettings,
 }) => {
-  const [bankId, setBankId] = useState<string>('all')
-  const [subject, setSubject] = useState<string>('全部')
-  const [qtype, setQtype] = useState<string>('all')
-  const [wrongOnly, setWrongOnly] = useState<boolean>(initialWrongOnly)
+  const [savedBookmark] = useState<PracticeBookmark | null>(() =>
+    initialWrongOnly || initialQuestionId ? null : readPracticeBookmark(),
+  )
+  const [bankId, setBankId] = useState<string>(savedBookmark?.bankId ?? 'all')
+  const [subject, setSubject] = useState<string>(savedBookmark?.subject ?? '全部')
+  const [qtype, setQtype] = useState<string>(savedBookmark?.qtype ?? 'all')
+  const [wrongOnly, setWrongOnly] = useState<boolean>(
+    savedBookmark?.wrongOnly ?? initialWrongOnly,
+  )
+  const [unansweredOnly, setUnansweredOnly] = useState<boolean>(
+    savedBookmark?.unansweredOnly ?? false,
+  )
+  const [reviewOnly, setReviewOnly] = useState<boolean>(
+    savedBookmark?.reviewOnly ?? false,
+  )
   const [sortBy, setSortBy] = useState<'default' | 'wrong_desc'>(
-    initialWrongOnly ? 'wrong_desc' : 'default',
+    savedBookmark?.sortBy ?? (initialWrongOnly ? 'wrong_desc' : 'default'),
   )
 
   const [questions, setQuestions] = useState<Question[]>([])
   const [index, setIndex] = useState<number>(0)
+  const [jumpValue, setJumpValue] = useState<string>('1')
   const [loading, setLoading] = useState<boolean>(true)
   const [error, setError] = useState<string | null>(null)
 
@@ -73,9 +97,11 @@ export const PracticeView: React.FC<Props> = ({
   const [fillText, setFillText] = useState<string>('')
   const [subjText, setSubjText] = useState<string>('')
   const [hasCanvasInk, setHasCanvasInk] = useState<boolean>(false)
+  const [fillInputMode, setFillInputMode] = useState<'type' | 'handwrite'>('type')
 
   const [submitting, setSubmitting] = useState<boolean>(false)
   const [generating, setGenerating] = useState<boolean>(false)
+  const [flagging, setFlagging] = useState<boolean>(false)
   const [showRef, setShowRef] = useState<boolean>(false)
   const [currentAttempt, setCurrentAttempt] = useState<Attempt | null>(null)
   const [objFeedback, setObjFeedback] = useState<{
@@ -99,6 +125,9 @@ export const PracticeView: React.FC<Props> = ({
   const [canvasFullscreen, setCanvasFullscreen] = useState<boolean>(false)
 
   const canvasRef = useRef<DrawingCanvasHandle | null>(null)
+  const bookmarkResumeRef = useRef<number | null>(savedBookmark?.questionId ?? null)
+  const [bookmarkRestored, setBookmarkRestored] = useState<boolean>(Boolean(savedBookmark))
+  const firstWrongOnlyEffect = useRef(true)
 
   useEffect(() => {
     api
@@ -115,17 +144,30 @@ export const PracticeView: React.FC<Props> = ({
     setLoading(true)
     setError(null)
     try {
-      const list = await api.listQuestions({
+      let list = await api.listQuestions({
         bank_id: bankId === 'all' ? undefined : Number(bankId),
         subject: subject === '全部' ? undefined : subject,
         qtype: qtype === 'all' ? undefined : qtype,
         wrong_only: wrongOnly,
         sort: sortBy === 'wrong_desc' ? 'wrong_desc' : undefined,
       })
+      if (unansweredOnly) {
+        list = list.filter((item) => !item.latest_attempt)
+      }
+      if (reviewOnly) {
+        list = list.filter(
+          (item) => Array.isArray(item.tags) && item.tags.includes(REVIEW_TAG),
+        )
+      }
       setQuestions(list)
-      if (initialQuestionId) {
-        const idx = list.findIndex((q) => q.id === initialQuestionId)
+      const resumeId = initialQuestionId ?? bookmarkResumeRef.current
+      if (resumeId !== null && resumeId !== undefined) {
+        const idx = list.findIndex((q) => q.id === resumeId)
         setIndex(idx >= 0 ? idx : 0)
+        if (initialQuestionId === null && bookmarkResumeRef.current !== null) {
+          bookmarkResumeRef.current = null
+          if (idx < 0) setBookmarkRestored(false)
+        }
       } else {
         setIndex(0)
       }
@@ -134,11 +176,28 @@ export const PracticeView: React.FC<Props> = ({
     } finally {
       setLoading(false)
     }
-  }, [bankId, subject, qtype, wrongOnly, sortBy, initialQuestionId])
+  }, [
+    bankId,
+    subject,
+    qtype,
+    wrongOnly,
+    unansweredOnly,
+    reviewOnly,
+    sortBy,
+    initialQuestionId,
+  ])
 
   useEffect(() => {
+    if (firstWrongOnlyEffect.current) {
+      firstWrongOnlyEffect.current = false
+      return
+    }
     setWrongOnly(initialWrongOnly)
-    if (initialWrongOnly) setSortBy('wrong_desc')
+    if (initialWrongOnly) {
+      setUnansweredOnly(false)
+      setSortBy('wrong_desc')
+      setBookmarkRestored(false)
+    }
   }, [initialWrongOnly])
 
   useEffect(() => {
@@ -147,12 +206,58 @@ export const PracticeView: React.FC<Props> = ({
 
   const q = questions[index] || null
 
+  useEffect(() => {
+    setJumpValue(questions.length > 0 ? String(index + 1) : '')
+  }, [index, questions.length])
+
+  const commitQuestionJump = () => {
+    if (questions.length === 0) return
+    if (!jumpValue.trim()) {
+      setJumpValue(String(index + 1))
+      return
+    }
+    const requested = Number(jumpValue)
+    if (!Number.isInteger(requested)) {
+      setJumpValue(String(index + 1))
+      return
+    }
+    const next = Math.min(Math.max(requested, 1), questions.length) - 1
+    setIndex(next)
+    setJumpValue(String(next + 1))
+  }
+
+  useEffect(() => {
+    if (initialWrongOnly || loading || !q) return
+    writePracticeBookmark({
+      questionId: q.id,
+      bankId,
+      subject,
+      qtype,
+      sortBy,
+      wrongOnly,
+      unansweredOnly,
+      reviewOnly,
+    })
+  }, [
+    initialWrongOnly,
+    loading,
+    q?.id,
+    bankId,
+    subject,
+    qtype,
+    sortBy,
+    wrongOnly,
+    unansweredOnly,
+    reviewOnly,
+  ])
+
   // Reset per-question inputs when question changes
   useEffect(() => {
     setSelectedOption('')
     setFillText('')
     setSubjText('')
     setHasCanvasInk(false)
+    setFillInputMode('type')
     setShowRef(false)
     setObjFeedback(null)
     setCurrentAttempt(q?.latest_attempt || null)
@@ -267,6 +372,10 @@ export const PracticeView: React.FC<Props> = ({
       setError('请先在数位板画布上书写/作图，或在下方输入文字答案。')
       return
     }
+    if (useAi && q.qtype === 'fill' && !q.answer?.trim()) {
+      setError('该题暂无标准答案，请先点击「AI 生成答案」，或切换回键盘输入。')
+      return
+    }
     setSubmitting(true)
     setError(null)
     try {
@@ -379,8 +488,83 @@ export const PracticeView: React.FC<Props> = ({
     </div>
   ) : null
 
+  const isFillHandwrite = q?.qtype === 'fill' && fillInputMode === 'handwrite'
+  const isReviewFlagged = Boolean(q?.tags?.includes(REVIEW_TAG))
+
+  const selectFillMode = (mode: 'type' | 'handwrite') => {
+    setFillInputMode(mode)
+    setHasCanvasInk(false)
+    setError(null)
+  }
+
+  const handleToggleReviewFlag = async () => {
+    if (!q || flagging) return
+    const nextTags = isReviewFlagged
+      ? (q.tags || []).filter((tag) => tag !== REVIEW_TAG)
+      : [...(q.tags || []), REVIEW_TAG]
+    setFlagging(true)
+    setError(null)
+    try {
+      const updated = await api.updateQuestion(q.id, { tags: nextTags })
+      if (reviewOnly && isReviewFlagged) {
+        const next = questions.filter((item) => item.id !== q.id)
+        setQuestions(next)
+        setIndex((prev) => Math.min(prev, Math.max(0, next.length - 1)))
+      } else {
+        setQuestions((prev) => prev.map((item) => (item.id === q.id ? updated : item)))
+      }
+    } catch (e: any) {
+      setError(e.message || '标记失败')
+    } finally {
+      setFlagging(false)
+    }
+  }
+
   return (
     <div className="max-w-5xl mx-auto space-y-4">
+      {bookmarkRestored && q && questions.length > 0 && (
+        <div className="relative overflow-hidden rounded-2xl border border-amber-200/80 bg-[linear-gradient(110deg,#fff7e6_0%,#fffdf7_55%,#ffffff_100%)] px-4 py-3 shadow-[0_10px_30px_-20px_rgba(180,83,9,0.55)]">
+          <div
+            className="pointer-events-none absolute right-5 top-0 h-11 w-5 bg-gradient-to-b from-amber-400 to-orange-500"
+            style={{ clipPath: 'polygon(0 0, 100% 0, 100% 100%, 50% 82%, 0 100%)' }}
+          />
+          <div className="relative flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-amber-400 to-orange-500 text-white shadow-md shadow-amber-200">
+                <Bookmark className="h-5 w-5 fill-current" />
+              </div>
+              <div>
+                <div className="text-[11px] font-semibold uppercase tracking-[0.2em] text-amber-700">
+                  Auto bookmark
+                </div>
+                <div className="text-sm font-semibold text-slate-800">
+                  已自动续上上次进度 · 第 {index + 1} / {questions.length} 题
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setIndex(0)
+                  setBookmarkRestored(false)
+                }}
+                className="rounded-lg border border-amber-200 bg-white/80 px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-50"
+              >
+                从头开始
+              </button>
+              <button
+                type="button"
+                onClick={() => setBookmarkRestored(false)}
+                className="rounded-lg px-2.5 py-1.5 text-xs text-slate-500 hover:bg-white/70"
+              >
+                收起
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 shadow-sm">
         <div className="flex flex-wrap items-center gap-2">
@@ -435,10 +619,38 @@ export const PracticeView: React.FC<Props> = ({
             <input
               type="checkbox"
               checked={wrongOnly}
-              onChange={(e) => setWrongOnly(e.target.checked)}
+              onChange={(e) => {
+                const checked = e.target.checked
+                setWrongOnly(checked)
+                if (checked) setUnansweredOnly(false)
+              }}
               className="accent-rose-600"
             />
             只看错题
+          </label>
+
+          <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-sm text-slate-700 hover:bg-slate-100 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={unansweredOnly}
+              onChange={(e) => {
+                const checked = e.target.checked
+                setUnansweredOnly(checked)
+                if (checked) setWrongOnly(false)
+              }}
+              className="accent-blue-600"
+            />
+            只看未做
+          </label>
+
+          <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-sm text-slate-700 hover:bg-slate-100 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={reviewOnly}
+              onChange={(e) => setReviewOnly(e.target.checked)}
+              className="accent-amber-600"
+            />
+            只看待核查
           </label>
         </div>
 
@@ -452,9 +664,30 @@ export const PracticeView: React.FC<Props> = ({
           >
             <ChevronLeft className="w-4 h-4" />
           </button>
-          <span className="min-w-[70px] text-center font-medium tabular-nums">
-            {questions.length > 0 ? `${index + 1} / ${questions.length}` : '0 / 0'}
-          </span>
+          <div className="flex items-center gap-1.5">
+            <input
+              type="number"
+              min={1}
+              max={Math.max(1, questions.length)}
+              step={1}
+              value={jumpValue}
+              disabled={questions.length === 0}
+              onChange={(e) => setJumpValue(e.target.value)}
+              onBlur={commitQuestionJump}
+              onFocus={(e) => e.currentTarget.select()}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  e.currentTarget.blur()
+                }
+              }}
+              title="输入题号后按回车或点击别处跳转"
+              aria-label="跳转到第几题"
+              className="w-14 px-1.5 py-1 rounded-lg border border-slate-200 bg-slate-50 text-center font-medium tabular-nums text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 disabled:opacity-50"
+            />
+            <span className="text-slate-400">/</span>
+            <span className="tabular-nums">{questions.length}</span>
+          </div>
           <button
             type="button"
             onClick={goNext}
@@ -530,7 +763,13 @@ export const PracticeView: React.FC<Props> = ({
       ) : !q ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-16 text-center">
           <div className="text-lg font-semibold text-slate-700">
-            {wrongOnly ? '太棒了，当前筛选下没有错题！' : '当前筛选条件下没有题目'}
+            {reviewOnly
+              ? '当前筛选下没有待核查题目！'
+              : unansweredOnly
+                ? '当前筛选下没有未做题！'
+                : wrongOnly
+                  ? '太棒了，当前筛选下没有错题！'
+                  : '当前筛选条件下没有题目'}
           </div>
           <p className="mt-1.5 text-sm text-slate-500">
             你可以切换筛选条件，或前往「导入题库」上传 PDF / Word 试卷。
@@ -582,7 +821,28 @@ export const PracticeView: React.FC<Props> = ({
                   </span>
                 )}
               </div>
-              <span className="text-xs text-slate-400">题号 #{q.id}</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleToggleReviewFlag}
+                  disabled={flagging}
+                  aria-pressed={isReviewFlagged}
+                  title="标记为待核查，之后可在筛选条件中查看"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium transition disabled:opacity-50 ${
+                    isReviewFlagged
+                      ? 'border-amber-300 bg-amber-50 text-amber-800'
+                      : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-50'
+                  }`}
+                >
+                  <Flag
+                    className={`w-3.5 h-3.5 ${
+                      isReviewFlagged ? 'fill-amber-400 text-amber-600' : ''
+                    }`}
+                  />
+                  {isReviewFlagged ? '已标待核查' : '标记待核查'}
+                </button>
+                <span className="text-xs text-slate-400">题号 #{q.id}</span>
+              </div>
             </div>
 
             {/* Prompt */}
@@ -635,19 +895,71 @@ export const PracticeView: React.FC<Props> = ({
 
             {q.qtype === 'fill' && (
               <div className="pt-1 space-y-2">
-                <label className="text-xs font-medium text-slate-500">
-                  输入你的答案（多空题请用 <code className="px-1 bg-slate-100 rounded">||</code> 或逗号分隔）
-                </label>
-                <input
-                  type="text"
-                  value={fillText}
-                  onChange={(e) => setFillText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleSubmitObjective()
-                  }}
-                  placeholder="在此输入答案，按回车可直接提交..."
-                  className="w-full px-4 py-3 rounded-xl border border-slate-300 text-[15px] focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
-                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-medium text-slate-500">
+                    {fillInputMode === 'type' ? (
+                      <>
+                        输入你的答案（多空题请用{' '}
+                        <code className="px-1 bg-slate-100 rounded">||</code> 或逗号分隔）
+                      </>
+                    ) : (
+                      '手写答案（AI 识别并判卷）'
+                    )}
+                  </label>
+                  <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => selectFillMode('type')}
+                      className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium transition ${
+                        fillInputMode === 'type'
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-500 hover:text-slate-700'
+                      }`}
+                    >
+                      <Keyboard className="w-3.5 h-3.5" />
+                      键盘
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => selectFillMode('handwrite')}
+                      className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium transition ${
+                        fillInputMode === 'handwrite'
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-500 hover:text-slate-700'
+                      }`}
+                    >
+                      <PenLine className="w-3.5 h-3.5" />
+                      手写
+                    </button>
+                  </div>
+                </div>
+                {fillInputMode === 'type' ? (
+                  <input
+                    type="text"
+                    value={fillText}
+                    onChange={(e) => setFillText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleSubmitObjective()
+                    }}
+                    placeholder="在此输入答案，按回车可直接提交..."
+                    className="w-full px-4 py-3 rounded-xl border border-slate-300 text-[15px] focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
+                  />
+                ) : (
+                  <div className="space-y-2">
+                    <div className="text-xs text-slate-500">
+                      直接在画板上写出最终答案，提交后由 AI 识别并判卷；识别有误会保留申诉入口。
+                    </div>
+                    <DrawingCanvas
+                      ref={canvasRef}
+                      questionKey={`fill-${q.id}`}
+                      defaultBg="blank"
+                      height={300}
+                      onChangeDirty={setHasCanvasInk}
+                      questionOverlay={questionOverlay}
+                      onFullscreenChange={setCanvasFullscreen}
+                    />
+                  </div>
+                )}
               </div>
             )}
 
@@ -686,7 +998,7 @@ export const PracticeView: React.FC<Props> = ({
             {/* Action Bar */}
             <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100">
               <div className="flex flex-wrap items-center gap-2">
-                {q.qtype === 'single' || q.qtype === 'fill' ? (
+                {q.qtype === 'single' || (q.qtype === 'fill' && !isFillHandwrite) ? (
                   <button
                     type="button"
                     onClick={handleSubmitObjective}
@@ -965,7 +1277,9 @@ export const PracticeView: React.FC<Props> = ({
               )}
 
               {/* Appeal / Regrade Conversation Panel (for subjective/drawing attempts) */}
-              {(q.qtype === 'short' || q.qtype === 'drawing') && (
+              {(q.qtype === 'short' ||
+                q.qtype === 'drawing' ||
+                Boolean(currentAttempt?.drawing_path)) && (
                 <div className="rounded-xl border border-indigo-200 bg-white p-4 space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="text-xs font-semibold text-indigo-800 flex items-center gap-1.5">

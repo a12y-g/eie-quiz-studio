@@ -5,8 +5,10 @@ import {
   Cpu,
   Database,
   FileUp,
+  Menu,
   PenTool,
   Settings,
+  X,
 } from 'lucide-react'
 import { api } from './api'
 import type { Bank, Stats } from './types'
@@ -23,6 +25,7 @@ export const App: React.FC = () => {
   const [stats, setStats] = useState<Stats | null>(null)
   const [hasApiKey, setHasApiKey] = useState<boolean>(true)
   const [jumpQuestionId, setJumpQuestionId] = useState<number | null>(null)
+  const [navOpen, setNavOpen] = useState<boolean>(false)
 
   const refreshMeta = useCallback(async () => {
     try {
@@ -43,6 +46,15 @@ export const App: React.FC = () => {
     refreshMeta()
   }, [refreshMeta])
 
+  useEffect(() => {
+    if (!navOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setNavOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [navOpen])
+
   const navItem = (
     id: Tab,
     label: string,
@@ -54,6 +66,7 @@ export const App: React.FC = () => {
       onClick={() => {
         setJumpQuestionId(null)
         setTab(id)
+        setNavOpen(false)
       }}
       className={`w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-medium transition ${
         tab === id
@@ -78,19 +91,62 @@ export const App: React.FC = () => {
   )
 
   return (
-    <div className="min-h-screen flex flex-col md:flex-row bg-[#F6F8FB]">
+    <div className="min-h-screen flex flex-col lg:flex-row bg-[#F6F8FB]">
+      {/* Mobile / tablet header */}
+      <header className="lg:hidden sticky top-0 z-20 flex items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3">
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-xl bg-slate-900 text-white flex items-center justify-center shadow-sm">
+            <Cpu className="w-4 h-4" />
+          </div>
+          <span className="font-bold text-slate-900">电子信息刷题工坊</span>
+        </div>
+        <button
+          type="button"
+          onClick={() => setNavOpen(true)}
+          className="p-2 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
+          aria-label="打开导航菜单"
+          aria-expanded={navOpen}
+          aria-controls="app-sidebar"
+        >
+          <Menu className="w-5 h-5" />
+        </button>
+      </header>
+
+      {navOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-slate-900/35 lg:hidden"
+          onClick={() => setNavOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
       {/* Sidebar */}
-      <aside className="w-full md:w-64 shrink-0 border-b md:border-b-0 md:border-r border-slate-200 bg-white flex flex-col justify-between p-4 gap-4">
+      <aside
+        id="app-sidebar"
+        className={`fixed inset-y-0 left-0 z-40 flex w-72 max-w-[85vw] shrink-0 flex-col justify-between gap-4 overflow-y-auto border-r border-slate-200 bg-white p-4 shadow-xl transition-transform duration-200 lg:static lg:inset-auto lg:z-auto lg:w-64 lg:max-w-none lg:translate-x-0 lg:visible lg:shadow-none lg:transition-none ${
+          navOpen ? 'visible translate-x-0' : 'invisible -translate-x-full'
+        }`}
+      >
         <div className="space-y-5">
           {/* Brand */}
-          <div className="flex items-center gap-2.5 px-1">
-            <div className="w-9 h-9 rounded-xl bg-slate-900 text-white flex items-center justify-center shadow-sm">
-              <Cpu className="w-5 h-5" />
+          <div className="flex items-center justify-between gap-2.5 px-1">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-slate-900 text-white flex items-center justify-center shadow-sm">
+                <Cpu className="w-5 h-5" />
+              </div>
+              <div>
+                <div className="font-bold text-slate-900 leading-tight">电子信息刷题工坊</div>
+                <div className="text-[11px] text-slate-500">电路 · 模电 · 数据结构</div>
+              </div>
             </div>
-            <div>
-              <div className="font-bold text-slate-900 leading-tight">电子信息刷题工坊</div>
-              <div className="text-[11px] text-slate-500">电路 · 模电 · 数据结构</div>
-            </div>
+            <button
+              type="button"
+              onClick={() => setNavOpen(false)}
+              className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 lg:hidden"
+              aria-label="关闭导航菜单"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
 
           <nav className="space-y-1">
@@ -104,7 +160,10 @@ export const App: React.FC = () => {
           {!hasApiKey && (
             <button
               type="button"
-              onClick={() => setTab('settings')}
+              onClick={() => {
+                setNavOpen(false)
+                setTab('settings')
+              }}
               className="w-full text-left rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 hover:bg-amber-100/70 transition flex items-start gap-2"
             >
               <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
@@ -147,7 +206,7 @@ export const App: React.FC = () => {
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 p-4 md:p-6 overflow-y-auto">
+      <main className="min-w-0 flex-1 p-4 md:p-6 overflow-y-auto">
         {(tab === 'practice' || tab === 'wrong') && (
           <PracticeView
             banks={banks}

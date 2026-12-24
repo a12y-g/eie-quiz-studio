@@ -17,6 +17,26 @@ JUDGMENT_JSON_RULE = (
     '"answer" 填 "A"（对/√/正确）或 "B"（错/×/错误）；不要只写 √/×。'
 )
 
+STRICT_EXTRACTION_RULE = """【严格提取模式（必须遵守）】
+1. 题干必须忠实于原文。允许把公式排版成 LaTeX，但不得改变系数、指数、符号、积分路径或条件；禁止改写、缩写、补全缺失条件。
+2. 不得为了套用标准公式而自行添加或删除因子（例如 1/(2πi)）；原文没有的不要加，原文有的要保留。
+3. 若题干缺少必要条件（如积分路径 C、变量范围、符号定义），不要猜测，在 warnings 中写明。
+4. answer 和 analysis 只能来自原文的答案/解析区；如果原文没有答案区或没有对应答案，留空即可，禁止自行求解或编造，也不要仅因缺少答案而写 warning。
+5. 每道题必须返回 source_quote：从原文中逐字摘录对应题干的关键片段，不能用改写后的题干代替。
+6. 只有确有疑点才写 warnings；没有疑点填 []。"""
+
+STRICT_SCHEMA_FIELDS = (
+    ',\n      "source_quote": "原文中对应题目的关键片段（逐字摘录）",'
+    '\n      "warnings": ["严格模式下发现的疑点；没有则填 []"]'
+)
+
+
+def _strict_prompt_parts(strict_mode: bool) -> tuple[str, str]:
+    """Return (extra JSON schema fields, extra prompt rules) for strict mode."""
+    if not strict_mode:
+        return "", ""
+    return STRICT_SCHEMA_FIELDS, "\n" + STRICT_EXTRACTION_RULE
+
 
 def _build_http_client(timeout: float) -> Optional[httpx.Client]:
     """
@@ -206,6 +226,7 @@ def parse_page_image_to_questions(
     default_subject: str = "电路",
     page_number: int = 1,
     model_override: Optional[str] = None,
+    strict_mode: bool = True,
 ) -> list[dict[str, Any]]:
     client, settings = _build_client()
     model = (model_override or settings.get("import_model") or "qwen3-vl-flash").strip()
@@ -220,6 +241,8 @@ def parse_page_image_to_questions(
         "所有数学公式使用 LaTeX（行内用 $...$，独立公式用 $$...$$），代码用 Markdown 代码块包裹。"
         "严格只输出合法 JSON 对象，不要附加任何解释性文字。"
     )
+
+    strict_fields, strict_rules = _strict_prompt_parts(strict_mode)
 
     user_prompt = f"""这是试卷/题库的第 {page_number} 页，默认学科参考：{default_subject}。
 请提取这一页上**所有完整或主要内容在本页的题目**，输出如下 JSON 格式：
@@ -236,7 +259,7 @@ def parse_page_image_to_questions(
       "analysis": "原图自带解析（若无则留空）",
       "rubric": "简答题/画图题的采分点提示（可留空）",
       "diagram_bbox": [ymin, xmin, ymax, xmax],
-      "tags": ["标签1"]
+      "tags": ["标签1"]{strict_fields}
     }}
   ]
 }}
@@ -253,6 +276,7 @@ def parse_page_image_to_questions(
 4. 如果页面只是封面、目录、空白页或没有任何题目，返回 `{{"questions": []}}`。
 5. `answer`、`analysis`、`rubric` 只有在图片中确实出现时才填写；如果原图没有答案或解析，请保持空字符串，**不要自行解题或补写解析**（后续需要时由单独功能生成）。
 6. 不要在 JSON 前后添加任何解释文字。
+{strict_rules}
 """
 
     resp = _create_chat_completion(
@@ -296,6 +320,7 @@ def parse_docx_text_to_questions(
     image_urls: list[str],
     default_subject: str = "电路",
     model_override: Optional[str] = None,
+    strict_mode: bool = True,
 ) -> tuple[list[dict[str, Any]], int]:
     """
     Parse arbitrarily long .docx text in chunks along paragraph boundaries so
@@ -315,6 +340,7 @@ def parse_docx_text_to_questions(
     )
 
     all_items: list[dict[str, Any]] = []
+    strict_fields, strict_rules = _strict_prompt_parts(strict_mode)
     for idx, part in enumerate(chunks, start=1):
         user_prompt = f"""默认学科：{default_subject}（第 {idx}/{len(chunks)} 段）
 文档包含以下可用图片 URL（如有）：
@@ -334,12 +360,13 @@ def parse_docx_text_to_questions(
       "analysis": "解析（无则留空）",
       "rubric": "",
       "image_path": "若题干附近有 [图片: /media/images/xxx] 则填入该 URL，否则留空",
-      "tags": []
+      "tags": []{strict_fields}
     }}
   ]
 }}
 
 {JUDGMENT_JSON_RULE}
+{strict_rules}
 
 原文（第 {idx}/{len(chunks)} 段）：
 {part}
@@ -412,6 +439,7 @@ def _parse_text_chunks(
     source_label: str = "PDF 题库文本",
     include_page_number: bool = True,
     extra_requirements: str = "",
+    strict_mode: bool = True,
 ) -> tuple[list[dict[str, Any]], int]:
     """Text-only fallback for PDFs whose text layer is good enough."""
     client, settings = _build_client()
@@ -431,6 +459,7 @@ def _parse_text_chunks(
         if include_page_number
         else ""
     )
+    strict_fields, strict_rules = _strict_prompt_parts(strict_mode)
 
     prompts: list[str] = []
     for idx, part in enumerate(chunks, start=1):
@@ -449,11 +478,12 @@ def _parse_text_chunks(
       "analysis": "解析（无则留空）",
       "rubric": "",
       "image_path": "",
-      "tags": []{page_field}
+      "tags": []{page_field}{strict_fields}
     }}
   ]
 }}
 {JUDGMENT_JSON_RULE}
+{strict_rules}
 {extra_requirements}{page_rule}
 
 原文（第 {idx}/{len(chunks)} 段）：
@@ -560,6 +590,7 @@ def _parse_exam_pair(
     *,
     label: str = "",
     model_override: Optional[str] = None,
+    strict_mode: bool = True,
 ) -> list[dict[str, Any]]:
     """Extract one exam set and merge its later answer/solution block."""
     if not answer_text.strip():
@@ -568,6 +599,7 @@ def _parse_exam_pair(
             default_subject,
             model_override=model_override,
             source_label="PDF 题库文本（纯文本，无答案区）",
+            strict_mode=strict_mode,
         )
         return items
 
@@ -594,6 +626,7 @@ def _parse_exam_pair(
         q_answer_blocks = [(chunk, answer_text) for chunk in q_chunks]
 
     all_items: list[dict[str, Any]] = []
+    strict_fields, strict_rules = _strict_prompt_parts(strict_mode)
     for q_part, a_part in q_answer_blocks:
         user_prompt = f"""【试卷/章节】{label}
 请只从【题目部分】提取题目，并把【参考答案/解析部分】中对应的答案与解析按题号、题型匹配到每道题。
@@ -618,10 +651,11 @@ def _parse_exam_pair(
       "analysis": "参考答案中的解析/解答过程",
       "rubric": "",
       "image_path": "",
-      "tags": []
+      "tags": []{strict_fields}
     }}
   ]
 }}
+{strict_rules}
 
 【题目部分】
 {q_part}
@@ -645,6 +679,7 @@ def parse_pdf_text_to_questions(
     text: str,
     default_subject: str = "电路",
     model_override: Optional[str] = None,
+    strict_mode: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """
     Fast local-text import for PDFs.
@@ -666,6 +701,7 @@ def parse_pdf_text_to_questions(
                         default_subject,
                         label=s["label"],
                         model_override=model_override,
+                        strict_mode=strict_mode,
                     ),
                     0,
                 )
@@ -674,6 +710,7 @@ def parse_pdf_text_to_questions(
                 default_subject,
                 model_override=model_override,
                 source_label="PDF 题库文本（纯文本，无答案区）",
+                strict_mode=strict_mode,
             )
             return part_items, n
 
@@ -700,6 +737,7 @@ def parse_pdf_text_to_questions(
         model_override=model_override,
         source_label="PDF 题库文本（已提取文本层）",
         include_page_number=True,
+        strict_mode=strict_mode,
         extra_requirements=(
             "\n如果答案或解析出现在题目之后的同一段文字、后续页或答案区，"
             "请按题号/题型匹配到对应题目，不要把它们单独提取成新题；"
@@ -806,13 +844,23 @@ def grade_subjective_submission(
     )
 
     is_drawing = question.get("qtype") == "drawing"
-    rubric_block = question.get("rubric") or "（题库未提供细则，请按高校专业课标准合理拆分采分点）"
+    is_fill = question.get("qtype") == "fill"
+    if is_fill:
+        rubric_block = question.get("rubric") or "（这是填空题的手写作答：重点核对最终答案；等价表达式、合理符号/单位按正确处理，不因缺少解题过程扣分。）"
+    else:
+        rubric_block = question.get("rubric") or "（题库未提供细则，请按高校专业课标准合理拆分采分点）"
+    qtype_label = "画图题" if is_drawing else ("填空题（手写答案）" if is_fill else "简答/计算/代码题")
+    task_note = (
+        "- 这是填空题的手写作答：只需核对最终答案是否正确；等价形式、符号顺序、单位或合理近似值应按正确/错误认真判断，不要因为学生没有写出推导过程而扣分。\n"
+        if is_fill
+        else ""
+    )
     ref_answer = question.get("answer") or "（题库未提供参考答案，请先自行准确求解后再对比判分）"
 
     instruction = f"""请批改学生的作答。你必须严格遵守**“先转录识别 → 再逐点核验 → 最后打分”**的流程：
 
 【学科】{question.get("subject")}
-【题型】{"画图题" if is_drawing else "简答/计算/代码题"}
+【题型】{qtype_label}
 【题干】{question.get("prompt")}
 【参考答案】{ref_answer}
 【评分细则】{rubric_block}
@@ -820,6 +868,7 @@ def grade_subjective_submission(
 
 图片说明：
 - {"第1张图为【原题配图】，" if q_img_url else ""}{"附带的最后1张图为【学生数位板作答截图】。" if student_img_url else "本次无学生手写图片。"}
+{task_note}
 
 请特别关注：
 - 电路/模电题：拓扑连接关系（串并联、接地、节点标号）、运放正负输入端极性、二极管/电流源方向、关键公式符号及单位、波形拐点/幅值/相位。
@@ -859,7 +908,7 @@ def grade_subjective_submission(
             {
                 "role": "system",
                 "content": (
-                    "你是严格但公正的电子信息工程专业课阅卷老师。擅长批改电路分析、模拟电子技术、数据结构的手写解答和手绘图。"
+                    "你是严格但公正的电子信息工程专业课阅卷老师。擅长批改电路分析、模拟电子技术、数据结构的手写解答、填空题答案和手绘图。"
                     "先描述你真正看到的笔迹和图形，不要臆测；输出合法 JSON。"
                 ),
             },
