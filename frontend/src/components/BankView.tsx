@@ -262,6 +262,9 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
   const [sortBy, setSortBy] = useState<'default' | 'wrong_desc'>('default')
   const [questions, setQuestions] = useState<Question[]>([])
   const [newBankName, setNewBankName] = useState('')
+  const [renamingBank, setRenamingBank] = useState<Bank | null>(null)
+  const [renameBankName, setRenameBankName] = useState('')
+  const [renamingBankBusy, setRenamingBankBusy] = useState(false)
   const [showAddQ, setShowAddQ] = useState(false)
   const [keyBusyId, setKeyBusyId] = useState<number | null>(null)
   const [missingAnswerOnly, setMissingAnswerOnly] = useState(false)
@@ -318,6 +321,40 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
     await api.createBank({ name, subject: '综合' })
     setNewBankName('')
     onChanged()
+  }
+
+  const openRenameBank = (bank: Bank) => {
+    setRenamingBank(bank)
+    setRenameBankName(bank.name)
+  }
+
+  const closeRenameBank = () => {
+    if (renamingBankBusy) return
+    setRenamingBank(null)
+  }
+
+  const handleRenameBank = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!renamingBank || renamingBankBusy) return
+    const name = renameBankName.trim()
+    if (!name) {
+      window.alert('题库名称不能为空。')
+      return
+    }
+    if (name === renamingBank.name) {
+      setRenamingBank(null)
+      return
+    }
+    setRenamingBankBusy(true)
+    try {
+      await api.renameBank(renamingBank.id, { name })
+      setRenamingBank(null)
+      onChanged()
+    } catch {
+      window.alert('重命名题库失败，请重试。')
+    } finally {
+      setRenamingBankBusy(false)
+    }
   }
 
   const handleDeleteBank = async (id: number) => {
@@ -726,6 +763,18 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
                 }`}
               >
                 {b.name} ({b.question_count})
+              </button>
+              <button
+                type="button"
+                onClick={() => openRenameBank(b)}
+                title="重命名题库"
+                className={`px-2 py-1.5 text-xs border-l border-white/30 ${
+                  selectedBankId === String(b.id)
+                    ? 'bg-slate-800 text-slate-300 hover:text-indigo-200'
+                    : 'bg-slate-100 text-slate-400 hover:text-indigo-600'
+                }`}
+              >
+                <Pencil className="w-3.5 h-3.5" />
               </button>
               <button
                 type="button"
@@ -1253,6 +1302,54 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {renamingBank && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) closeRenameBank()
+          }}
+        >
+          <form
+            onSubmit={handleRenameBank}
+            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl space-y-4"
+          >
+            <div>
+              <div className="text-lg font-bold text-slate-900">重命名题库</div>
+              <div className="mt-0.5 text-xs text-slate-500">
+                只修改题库名称；题目、作答记录和来源信息不会改变。
+              </div>
+            </div>
+            <input
+              type="text"
+              autoFocus
+              autoComplete="off"
+              maxLength={80}
+              value={renameBankName}
+              onChange={(e) => setRenameBankName(e.target.value)}
+              placeholder="请输入题库名称"
+              className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={closeRenameBank}
+                disabled={renamingBankBusy}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-sm text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={renamingBankBusy || !renameBankName.trim()}
+                className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium disabled:opacity-50"
+              >
+                {renamingBankBusy ? '保存中...' : '保存名称'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

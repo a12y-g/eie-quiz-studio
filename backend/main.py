@@ -597,6 +597,10 @@ class BankCreate(BaseModel):
     description: str = ""
 
 
+class BankRename(BaseModel):
+    name: str
+
+
 class QuestionCreate(BaseModel):
     bank_id: int
     qtype: str
@@ -900,6 +904,38 @@ def create_bank(payload: BankCreate):
             "description": payload.description.strip(),
             "question_count": 0,
             "created_at": ts,
+        }
+
+
+@app.put("/api/banks/{bank_id}")
+def rename_bank(bank_id: int, payload: BankRename):
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="题库名称不能为空")
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE banks SET name = ? WHERE id = ?",
+            (name, bank_id),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="题库不存在")
+        row = conn.execute(
+            """
+            SELECT b.*, COUNT(q.id) AS question_count
+            FROM banks b
+            LEFT JOIN questions q ON q.bank_id = b.id
+            WHERE b.id = ?
+            GROUP BY b.id
+            """,
+            (bank_id,),
+        ).fetchone()
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "subject": row["subject"],
+            "description": row["description"],
+            "question_count": row["question_count"],
+            "created_at": row["created_at"],
         }
 
 

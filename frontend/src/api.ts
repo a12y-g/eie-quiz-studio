@@ -55,6 +55,12 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
+  renameBank: (bankId: number, payload: { name: string }) =>
+    req<Bank>(`/api/banks/${bankId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
   deleteBank: (bankId: number) =>
     req<{ ok: boolean }>(`/api/banks/${bankId}`, { method: 'DELETE' }),
 
