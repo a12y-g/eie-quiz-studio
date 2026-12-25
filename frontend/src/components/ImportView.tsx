@@ -50,6 +50,40 @@ interface ScanConfig {
 
 type DraftFilter = 'all' | 'issues' | 'review' | 'truncated' | 'unmatched' | 'warned'
 
+const DRAFT_BATCH_STORAGE_KEY = 'eie_quiz_draft_batch_v1'
+const DRAFT_BATCH_TTL_MS = 72 * 60 * 60 * 1000
+
+interface DraftBatchMeta {
+  batch_id: string
+  started_at: string
+  saved_at: string
+  expires_at: string
+}
+
+interface PersistedDraftBatch extends DraftBatchMeta {
+  version: number
+  drafts: DraftImportQuestion[]
+  review_suggestions: Record<string, ReviewSuggestion>
+}
+
+function newDraftBatchId(): string {
+  return `draft-batch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+function formatDraftBatchTime(value?: string): string {
+  if (!value) return ''
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ''
+  return date.toLocaleString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+}
+
 const DRAFT_TRUNCATED_WARNING_RE =
   /截断|不完整|缺少后续|未显示完整|页面底部|漏掉/
 
@@ -231,6 +265,8 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
     Record<string, ReviewSuggestion>
   >({})
   const [drafts, setDrafts] = useState<DraftImportQuestion[]>([])
+  const [draftHydrated, setDraftHydrated] = useState(false)
+  const [draftBatch, setDraftBatch] = useState<DraftBatchMeta | null>(null)
   const [draftFilter, setDraftFilter] = useState<DraftFilter>('all')
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
   const [skipDuplicates, setSkipDuplicates] = useState(true)
@@ -244,11 +280,206 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
   const [scanConfigs, setScanConfigs] = useState<Record<string, ScanConfig>>({})
   const autoScannedRef = useRef(false)
   const draftIdRef = useRef(0)
+  const draftHydratedRef = useRef(false)
+  const draftBatchRef = useRef<DraftBatchMeta | null>(null)
+  const latestDraftsRef = useRef<DraftImportQuestion[]>([])
+  const latestReviewSuggestionsRef = useRef<Record<string, ReviewSuggestion>>({})
+  const draftStorageErrorRef = useRef(false)
+  latestDraftsRef.current = drafts
+  latestReviewSuggestionsRef.current = reviewSuggestions
 
   const nextDraftId = () => {
     draftIdRef.current += 1
     return `draft-${Date.now()}-${draftIdRef.current}`
   }
+
+  const persistDraftBatch = () => {
+    if (!draftHydratedRef.current) return
+    const currentDrafts = latestDraftsRef.current
+    if (!currentDrafts.length) {
+      try {
+        window.localStorage.removeItem(DRAFT_BATCH_STORAGE_KEY)
+      } catch {
+        // Ignore storage failures when there is nothing to persist.
+      }
+      if (draftBatchRef.current) {
+        draftBatchRef.current = null
+        setDraftBatch(null)
+      }
+      return
+    }
+    const now = new Date()
+    const existing = draftBatchRef.current
+    const meta: DraftBatchMeta = existing
+      ? {
+          ...existing,
+          saved_at: now.toISOString(),
+          expires_at: new Date(now.getTime() + DRAFT_BATCH_TTL_MS).toISOString(),
+        }
+      : {
+          batch_id: newDraftBatchId(),
+          started_at: now.toISOString(),
+          saved_at: now.toISOString(),
+          expires_at: new Date(now.getTime() + DRAFT_BATCH_TTL_MS).toISOString(),
+        }
+    const payload: PersistedDraftBatch = {
+      version: 1,
+      ...meta,
+      drafts: currentDrafts,
+      review_suggestions: latestReviewSuggestionsRef.current,
+    }
+    try {
+      window.localStorage.setItem(
+        DRAFT_BATCH_STORAGE_KEY,
+        JSON.stringify(payload),
+      )
+      draftBatchRef.current = meta
+      setDraftBatch(meta)
+      draftStorageErrorRef.current = false
+    } catch {
+      if (!draftStorageErrorRef.current) {
+        draftStorageErrorRef.current = true
+        setMsg({
+          type: 'err',
+          text: '草稿本地保存失败：浏览器存储空间不足或被禁用。请及时入库或清理部分草稿。',
+        })
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (draftHydratedRef.current) return
+    let restoredCount = 0
+    let clearedReason = ''
+    let storageUnavailable = false
+    try {
+      const raw = window.localStorage.getItem(DRAFT_BATCH_STORAGE_KEY)
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<PersistedDraftBatch>
+        if (parsed?.version !== 1 || !Array.isArray(parsed.drafts)) {
+          window.localStorage.removeItem(DRAFT_BATCH_STORAGE_KEY)
+          clearedReason = '本地草稿数据格式异常，已清理。'
+        } else if (parsed.drafts.length === 0) {
+          window.localStorage.removeItem(DRAFT_BATCH_STORAGE_KEY)
+        } else {
+          const now = Date.now()
+          const savedMs = Date.parse(String(parsed.saved_at || ''))
+          const expiresMs =
+            Date.parse(String(parsed.expires_at || '')) ||
+            (Number.isFinite(savedMs)
+              ? savedMs + DRAFT_BATCH_TTL_MS
+              : Number.NaN)
+          if (!Number.isFinite(expiresMs) || expiresMs <= now) {
+            window.localStorage.removeItem(DRAFT_BATCH_STORAGE_KEY)
+            clearedReason =
+              '上次未入库草稿已超过 72 小时未修改，已自动清理。'
+          } else {
+            const restoredDrafts = parsed.drafts.map((draft) =>
+              draft.draft_id ? draft : { ...draft, draft_id: nextDraftId() },
+            )
+            const meta: DraftBatchMeta = {
+              batch_id: parsed.batch_id || newDraftBatchId(),
+              started_at:
+                parsed.started_at || parsed.saved_at || new Date().toISOString(),
+              saved_at: parsed.saved_at || new Date().toISOString(),
+              expires_at:
+                parsed.expires_at ||
+                new Date(now + DRAFT_BATCH_TTL_MS).toISOString(),
+            }
+            setDrafts(restoredDrafts)
+            setReviewSuggestions(
+              parsed.review_suggestions &&
+                typeof parsed.review_suggestions === 'object' &&
+                !Array.isArray(parsed.review_suggestions)
+                ? parsed.review_suggestions
+                : {},
+            )
+            draftBatchRef.current = meta
+            setDraftBatch(meta)
+            restoredCount = restoredDrafts.length
+          }
+        }
+      }
+    } catch {
+      try {
+        window.localStorage.removeItem(DRAFT_BATCH_STORAGE_KEY)
+      } catch {
+        storageUnavailable = true
+      }
+      clearedReason = '本地草稿读取失败，已忽略旧数据。'
+    } finally {
+      draftHydratedRef.current = true
+      setDraftHydrated(true)
+      if (restoredCount > 0) {
+        setMsg({
+          type: 'ok',
+          text: `已从本机恢复 ${restoredCount} 道未入库草稿；草稿超过 72 小时未修改会自动清理。`,
+        })
+      } else if (storageUnavailable) {
+        setMsg({
+          type: 'err',
+          text: '浏览器本地存储不可用，当前草稿不会自动保存；已入库题库不受影响。',
+        })
+      } else if (clearedReason) {
+        setMsg({ type: 'err', text: clearedReason })
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!draftHydrated) return
+    if (!drafts.length) {
+      persistDraftBatch()
+      return
+    }
+    const timer = window.setTimeout(persistDraftBatch, 600)
+    return () => window.clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drafts, reviewSuggestions, draftHydrated])
+
+  useEffect(() => {
+    const flush = () => persistDraftBatch()
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flush()
+    }
+    window.addEventListener('pagehide', flush)
+    window.addEventListener('beforeunload', flush)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.removeEventListener('pagehide', flush)
+      window.removeEventListener('beforeunload', flush)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      flush()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const meta = draftBatchRef.current
+      if (!meta) return
+      const expiresAt = Date.parse(meta.expires_at)
+      if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) {
+        try {
+          window.localStorage.removeItem(DRAFT_BATCH_STORAGE_KEY)
+        } catch {
+          // Ignore storage failures while clearing an expired batch.
+        }
+        draftBatchRef.current = null
+        setDraftBatch(null)
+        latestDraftsRef.current = []
+        latestReviewSuggestionsRef.current = {}
+        setDrafts([])
+        setReviewSuggestions({})
+        setMsg({
+          type: 'ok',
+          text: '未入库草稿超过 72 小时未修改，已自动清理。已入库题库不受影响。',
+        })
+      }
+    }, 60_000)
+    return () => window.clearInterval(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const appendDrafts = (incoming: DraftImportQuestion[]) => {
     if (!incoming.length) return
@@ -1931,6 +2162,12 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
               <span className="font-semibold text-slate-900">
                 待入库题目 ({drafts.length} 道)
               </span>
+              {draftBatch && (
+                <span className="text-[11px] text-slate-500">
+                  草稿批次 {formatDraftBatchTime(draftBatch.started_at)} 开始
+                  {' · '}自动保存 {formatDraftBatchTime(draftBatch.saved_at)}
+                </span>
+              )}
               <span className="text-slate-400">保存到：</span>
               <select
                 value={targetBankId}
@@ -2114,6 +2351,9 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                   ' 当前截断题缺少源文件页码信息；重新导入原文件后才能 AI 复查。'}
               </div>
             )}
+            <div className="mt-1.5 text-[11px] text-slate-500">
+              草稿只保存在本机浏览器，超过 72 小时未修改会自动清理；已经入库的题库保存在本地数据库，不会受草稿清理影响。
+            </div>
           </div>
 
           {draftSubjects.length > 1 && (

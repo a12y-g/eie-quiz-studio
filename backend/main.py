@@ -127,7 +127,9 @@ def _strict_import_meta(
 
 init_db()
 seed_initial_data()
-cleanup_stale_uploads(max_age_hours=24.0)
+# Keep temporary source uploads long enough for 72-hour local drafts to be
+# reviewed by AI.  Imported banks do not depend on these temporary files.
+cleanup_stale_uploads(max_age_hours=168.0)
 
 app = FastAPI(title="电子信息刷题工坊 API", version="1.0.0")
 
