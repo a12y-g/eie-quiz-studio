@@ -4,6 +4,7 @@ import type {
   Bank,
   DefaultFolderInfo,
   DraftImportQuestion,
+  ExamStructureResult,
   FolderScanResult,
   ImportJob,
   ImportJobTask,
@@ -214,6 +215,13 @@ export const api = {
       body: JSON.stringify(payload),
       },
     ),
+
+  detectExamStructure: (payload: { file_token: string; start_page?: number; end_page?: number }) =>
+    req<ExamStructureResult>('/api/imports/detect-exam-structure', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
 
   parsePdfText: (payload: {
     file_token: string

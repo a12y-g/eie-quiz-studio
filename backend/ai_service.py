@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import re
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 
@@ -10,6 +11,7 @@ from openai import OpenAI
 
 from db import MEDIA_DIR, get_settings, now_iso
 from doc_parser import chunk_text, resize_image_bytes
+from question_normalizer import choice_letters, truth_value
 
 
 JUDGMENT_JSON_RULE = (
@@ -756,6 +758,159 @@ _EXAM_HEADING_RE = re.compile(
     r"\s*[（(]\s*([^）)\n]{1,12})\s*[）)]"
 )
 
+_PAGE_MARKER_RE = re.compile(r"\[第(\d+)页\]")
+
+
+def _find_page_markers(text: str) -> list[tuple[int, int]]:
+    return [(m.start(), int(m.group(1))) for m in _PAGE_MARKER_RE.finditer(text)]
+
+
+def _page_at_pos(markers: list[tuple[int, int]], pos: int, *, inclusive: bool = True) -> Optional[int]:
+    if not markers:
+        return None
+    page: Optional[int] = None
+    for m_pos, pno in markers:
+        if (m_pos <= pos) if inclusive else (m_pos < pos):
+            page = pno
+        else:
+            break
+    return page if page is not None else markers[0][1]
+
+
+def _pages_for_span(
+    full_text: str,
+    markers: list[tuple[int, int]],
+    start: int,
+    end: int,
+    allowed: Optional[set[int]] = None,
+) -> list[int]:
+    sp = _page_at_pos(markers, start, inclusive=True)
+    # Strip trailing page markers that directly introduce the *next* heading
+    trimmed = re.sub(r"(?:\s*\[第\d+页\]\s*)+$", "", full_text[start:end])
+    effective_end = start + len(trimmed) if trimmed else end
+    ep = _page_at_pos(markers, effective_end, inclusive=False)
+    if sp is None:
+        return []
+    if ep is None or ep < sp:
+        ep = sp
+    pages = list(range(sp, ep + 1))
+    if allowed is not None:
+        filtered = [p for p in pages if p in allowed]
+        if filtered:
+            return filtered
+    return pages
+
+
+def extract_exam_sets_with_pages(
+    page_texts: list[tuple[int, str]],
+    *,
+    question_pages_filter: Optional[set[int]] = None,
+    answer_pages_filter: Optional[set[int]] = None,
+) -> dict[str, Any]:
+    """
+    Detect mirrored exam headings across PDF pages and return per-set exact
+    `question_pages` and `answer_pages` intervals.
+    """
+    full_text = "\n".join(
+        f"[第{int(pno)}页]\n{t or ''}" for pno, t in page_texts
+    )
+    markers = _find_page_markers(full_text)
+
+    question_heads: list[tuple[int, str, str]] = []
+    answer_heads: list[tuple[int, str, str]] = []
+    for m in _EXAM_HEADING_RE.finditer(full_text):
+        key = re.sub(r"\s+", "", m.group(1))
+        title = re.sub(r"\s+", "", m.group(0))
+        line_start = full_text.rfind("\n", 0, m.start()) + 1
+        after = full_text[m.end() : m.end() + 20]
+        if re.match(r"\s*参考答案", after):
+            answer_heads.append((line_start, key, title))
+        else:
+            question_heads.append((line_start, key, title))
+
+    if not question_heads or not answer_heads:
+        return {
+            "has_exam_pairs": False,
+            "sets": [],
+            "question_start": None,
+            "question_end": None,
+            "answer_start": None,
+            "answer_end": None,
+        }
+
+    # Only use mirrored pairing when answer headings really begin after the question headings.
+    if min(pos for pos, _, _ in answer_heads) <= max(pos for pos, _, _ in question_heads):
+        return {
+            "has_exam_pairs": False,
+            "sets": [],
+            "question_start": None,
+            "question_end": None,
+            "answer_start": None,
+            "answer_end": None,
+        }
+
+    answer_by_key: dict[str, list[int]] = {}
+    all_answer_pages: list[int] = []
+    for i, (start, key, _) in enumerate(answer_heads):
+        end = answer_heads[i + 1][0] if i + 1 < len(answer_heads) else len(full_text)
+        pages = _pages_for_span(full_text, markers, start, end, allowed=answer_pages_filter)
+        if pages and key not in answer_by_key:
+            answer_by_key[key] = pages
+        all_answer_pages.extend(pages)
+
+    answer_region_start = answer_heads[0][0]
+    sets: list[dict[str, Any]] = []
+    all_question_pages: list[int] = []
+    for i, (start, key, title) in enumerate(question_heads):
+        end = (
+            question_heads[i + 1][0]
+            if i + 1 < len(question_heads)
+            else answer_region_start
+        )
+        # Skip tiny duplicate headings (e.g., table of contents line)
+        if len(full_text[start:end].strip()) < 30:
+            continue
+        q_pages = _pages_for_span(full_text, markers, start, end, allowed=question_pages_filter)
+        if question_pages_filter is not None and not any(
+            p in question_pages_filter for p in q_pages
+        ):
+            continue
+        a_pages = answer_by_key.get(key, [])
+        if answer_pages_filter is not None:
+            a_pages = [p for p in a_pages if p in answer_pages_filter]
+        # Avoid accidentally putting an answer page inside question pages when ranges are adjacent
+        if a_pages and question_pages_filter is None:
+            first_ans_start = answer_heads[0][0]
+            first_ans_page = _page_at_pos(markers, first_ans_start, inclusive=True)
+            if (
+                first_ans_page is not None
+                and len(q_pages) > 1
+                and q_pages[-1] == first_ans_page
+            ):
+                # The final question span often includes the page where the
+                # shared answer section begins.  That page belongs to the
+                # answer section, not to the last question set.
+                q_pages = q_pages[:-1]
+        all_question_pages.extend(q_pages)
+        sets.append(
+            {
+                "label": key,
+                "paper_label": title,
+                "question_pages": q_pages,
+                "answer_pages": a_pages,
+                "matched": bool(a_pages),
+            }
+        )
+
+    return {
+        "has_exam_pairs": bool(sets and any(s["matched"] for s in sets)),
+        "sets": sets,
+        "question_start": min(all_question_pages) if all_question_pages else None,
+        "question_end": max(all_question_pages) if all_question_pages else None,
+        "answer_start": min(all_answer_pages) if all_answer_pages else None,
+        "answer_end": max(all_answer_pages) if all_answer_pages else None,
+    }
+
 
 def _extract_exam_sets(text: str) -> list[dict[str, str]]:
     """
@@ -1067,6 +1222,663 @@ def parse_pdf_text_parse_unit(
         extra_requirements=TEXT_ANSWER_MATCH_HINT,
     )
     return items
+
+
+def _canonical_section(section: str) -> str:
+    s = str(section or "").strip().lower()
+    if not s:
+        return ""
+    if "判断" in s:
+        return "judge"
+    if "填空" in s:
+        return "fill"
+    if "多选" in s:
+        return "multi"
+    if "单选" in s or "选择" in s:
+        return "single"
+    if "证明" in s:
+        return "proof"
+    if "计算" in s:
+        return "calc"
+    if "画图" in s or "作图" in s:
+        return "drawing"
+    if "简答" in s or "解答" in s or "综合" in s or "应用" in s:
+        return "short"
+    return re.sub(r"^[一二三四五六七八九十\d]+[、.．)\s]+", "", s)
+
+
+def _extract_int_qnum(value: str) -> Optional[int]:
+    m = re.search(r"\d+", str(value or ""))
+    if not m:
+        return None
+    try:
+        n = int(m.group(0))
+        return n if 1 <= n <= 200 else None
+    except ValueError:
+        return None
+
+
+def _detect_missing_question_numbers(
+    questions: list[dict[str, Any]],
+) -> dict[str, list[int]]:
+    """
+    Group questions by canonical section name and detect gaps like [8, 9, 10] -> missing [1..7].
+    Returns {section_display_name: [missing_nums]}.
+    """
+    grouped: dict[str, tuple[str, set[int]]] = {}
+    for q in questions:
+        sec_raw = str(q.get("section") or "").strip()
+        canon = _canonical_section(sec_raw)
+        num = _extract_int_qnum(str(q.get("question_number") or ""))
+        if not canon or num is None:
+            continue
+        display, nums = grouped.get(canon, (sec_raw or canon, set()))
+        nums.add(num)
+        grouped[canon] = (display, nums)
+
+    missing: dict[str, list[int]] = {}
+    for _, (display, nums) in grouped.items():
+        hi = max(nums)
+        gaps = [n for n in range(1, hi + 1) if n not in nums]
+        if gaps:
+            missing[display] = gaps
+    return missing
+
+
+def _normalize_match_key(section: str, question_number: str) -> str:
+    sec = _canonical_section(section)
+    num = _extract_int_qnum(question_number)
+    if num is None:
+        raw_num = re.sub(r"[\s、.．()（）:：]+", "", str(question_number or "").lower())
+        if not raw_num:
+            return ""
+        return f"{sec}::{raw_num}" if sec else raw_num
+    return f"{sec}::{num}" if sec else str(num)
+
+
+def _extract_exam_questions_from_single_page(
+    *,
+    paper_label: str,
+    label: str,
+    page_number: int,
+    page_png_bytes: bytes,
+    default_subject: str,
+    client: OpenAI,
+    model: str,
+    settings: dict[str, str],
+    strict_mode: bool = True,
+    missing_hint: str = "",
+) -> list[dict[str, Any]]:
+    max_side = max(1400, int(settings.get("max_image_size", "1200") or 1200))
+    data_url = _bytes_to_data_url(
+        page_png_bytes, max_side=max_side, prefer_jpeg=_prefer_jpeg(settings)
+    )
+    strict_fields, strict_rules = _strict_prompt_parts(strict_mode)
+    extra_hint = f"\n【漏题补全重点】\n{missing_hint}\n" if missing_hint else ""
+
+    system_prompt = (
+        "你是极其严谨的电子信息工程/高等数学试卷视觉转录专家。"
+        "你的第一任务是**零漏题**：必须按页内顺序逐题提取，绝不能跳题、合并或从中间开始录。"
+        "所有公式使用 LaTeX（行内 $...$，独立 $$...$$），严格只输出合法 JSON 对象。"
+    )
+    user_prompt = f"""当前是第 {page_number} 页，目标试卷是：**「{paper_label or label}」**，默认学科：{default_subject}。
+请逐题完整提取这一页上**属于「{paper_label or label}」**的所有题目。
+{extra_hint}
+严格遵守：
+1. **边界过滤**：如果这一页同时包含其他试卷（例如上一套的结尾或下一套的开头），**只提取属于「{paper_label or label}」的题目**，忽略其他试卷。
+2. **禁止跳题**：每个大题（判断题、填空题、选择题、计算题、证明题等）都必须从本页出现的**第一个题号开始逐题提取到最后一个题号**，不要跳过任何一题。
+3. **填写 `section` 和 `question_number`**：例如 `"section": "二、填空题"`, `"question_number": "1"`。
+4. {JUDGMENT_JSON_RULE}
+5. {CHOICE_TYPE_RULE}
+6. 若本页题目无答案，请把 `answer` 和 `analysis` 留空字符串（答案会在下一步由参考答案页精准配对），**不要自行解题**。
+7. 有配图时填 `diagram_bbox: [ymin, xmin, ymax, xmax]`（0~1000），否则 `null`。
+
+输出如下 JSON 对象：
+{{
+  "questions": [
+    {{
+      "paper_label": "{paper_label or label}",
+      "section": "大题名称（如 一、判断题 / 二、填空题 / 三、计算题 / 四、证明题）",
+      "question_number": "题号（如 1 / 2 / 3）",
+      "qtype": "single | multi | fill | short | drawing",
+      "subject": "{default_subject}",
+      "chapter": "",
+      "difficulty": 2,
+      "prompt": "完整题干（不含选项，公式用 $...$）",
+      "options": ["A. ...", "B. ..."],
+      "answer": "",
+      "analysis": "",
+      "rubric": "",
+      "page_number": {page_number},
+      "diagram_page": null,
+      "diagram_bbox": null,
+      "tags": []{strict_fields}
+    }}
+  ]
+}}
+{strict_rules}
+"""
+    resp = _create_chat_completion(
+        client,
+        model=model,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_prompt},
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                ],
+            },
+        ],
+        temperature=0.0,
+        max_tokens=VISION_MAX_TOKENS,
+        fast_mode=_fast_mode_enabled(settings),
+    )
+    raw = resp.choices[0].message.content or "{}"
+    finish_reason = getattr(resp.choices[0], "finish_reason", None)
+    if finish_reason == "length":
+        raise ModelOutputTooLong(f"第 {page_number} 页输出达到长度上限。")
+    parsed = _extract_json_block(raw)
+    items = parsed.get("questions", []) if isinstance(parsed, dict) else []
+    out: list[dict[str, Any]] = []
+    for q in items if isinstance(items, list) else []:
+        if not isinstance(q, dict):
+            continue
+        q.setdefault("paper_label", paper_label or label)
+        q["page_number"] = page_number
+        if q.get("diagram_bbox") and not q.get("diagram_page"):
+            q["diagram_page"] = page_number
+        out.append(q)
+    return out
+
+
+def _extract_answers_from_images(
+    label: str,
+    answer_page_images: list[tuple[int, bytes]],
+    *,
+    client: OpenAI,
+    model: str,
+    settings: dict[str, str],
+) -> list[dict[str, Any]]:
+    max_side = max(1200, int(settings.get("max_image_size", "1200") or 1200))
+    prefer_jpeg = _prefer_jpeg(settings)
+    content: list[dict[str, Any]] = [
+        {
+            "type": "text",
+            "text": f"""以下是试卷「{label}」的参考答案页图片。
+请只提取每一道题的最终答案与解题过程，严格输出合法 JSON 对象：
+{{
+  "answers": [
+    {{
+      "section": "大题标题或题型（如 一、选择题 / 二、填空题 / 三、计算题，无则留空）",
+      "question_number": "题号（如 1 / 2 / 3）",
+      "answer": "最终答案（单选填字母如 A；多选如 ABD；填空多空用 || 分隔）",
+      "analysis": "参考答案中的完整解题过程（无过程则留空字符串）",
+      "page_number": 0
+    }}
+  ]
+}}
+要求：
+1. 不要编造答案或步骤，严格忠实于图片；无内容返回 {{"answers": []}}。
+2. 如果答案页把多个题号写在同一行（例如 `1．×2．√ ３．√ ４．√`），必须拆成多条 answers：每条只放一个题号，绝不允许把 2、3、4 的答案合并进第 1 题的 answer。
+3. 判断题的答案请输出 A（√/对/正确）或 B（×/错/错误），不要只写符号。
+4. `section` 必须填写所在大题标题；不能因为题目紧凑就留空。不要漏掉任何一个题号。
+5. 每条 answer 只写该题自己的最终答案，不能把下一题题号或下一题答案写进去。""",
+        }
+    ]
+    for pno, png in answer_page_images:
+        content.append({"type": "text", "text": f"【参考答案页 · 第 {pno} 页】"})
+        content.append(
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": _bytes_to_data_url(
+                        png, max_side=max_side, prefer_jpeg=prefer_jpeg
+                    )
+                },
+            }
+        )
+    resp = _create_chat_completion(
+        client,
+        model=model,
+        messages=[
+            {
+                "role": "system",
+                "content": "你是严谨的电子信息工程试卷答案数字化助手，准确识别公式与解答步骤，只输出合法 JSON。",
+            },
+            {"role": "user", "content": content},
+        ],
+        temperature=0.1,
+        max_tokens=VISION_MAX_TOKENS,
+        fast_mode=_fast_mode_enabled(settings),
+    )
+    raw = resp.choices[0].message.content or "{}"
+    finish_reason = getattr(resp.choices[0], "finish_reason", None)
+    if finish_reason == "length":
+        raise ModelOutputTooLong("答案页输出达到长度上限，JSON 被截断。")
+    parsed = _extract_json_block(raw)
+    items = parsed.get("answers", []) if isinstance(parsed, dict) else []
+    return items if isinstance(items, list) else []
+
+
+UNMATCHED_ANSWER_WARNING = "未匹配到对应答案，请人工核对。"
+
+_OBJECTIVE_SECTION_KEYS = {"judge", "single", "multi"}
+_CN_SECTION_HEADING_ONLY_RE = re.compile(
+    r"^[一二三四五六七八九十]+\s*[、.．)）]\s*$"
+)
+_SECTION_NAME_PREFIX_RE = re.compile(
+    r"^(?:判断|选择|填空|计算|证明|解答|简答|应用|综合|画图)题"
+)
+_CN_SECTION_HEADING_RE = re.compile(
+    r"^([一二三四五六七八九十]+)\s*[、.．)）]\s*(.*)$"
+)
+_OBJECTIVE_ANSWER_RE = re.compile(
+    r"(?<!\d)(\d{1,2})\s*[.．、)）]\s*[（(]?\s*"
+    r"(正确|错误|对|错|√|×|✓|✗|✔|✘|[A-Fa-f](?:\s*[,，、;；/|]?\s*[A-Fa-f]){0,5})"
+    r"\s*[）)]?"
+)
+
+
+def _answer_text_lines(text: str) -> list[str]:
+    """Normalize an answer page and join a split Chinese section heading."""
+    normalized = unicodedata.normalize("NFKC", text or "")
+    raw_lines = [line.strip() for line in normalized.replace("\r", "\n").split("\n")]
+    lines: list[str] = []
+    index = 0
+    while index < len(raw_lines):
+        line = raw_lines[index]
+        if _CN_SECTION_HEADING_ONLY_RE.match(line):
+            next_index = index + 1
+            while next_index < len(raw_lines) and not raw_lines[next_index]:
+                next_index += 1
+            if (
+                next_index < len(raw_lines)
+                and _SECTION_NAME_PREFIX_RE.match(raw_lines[next_index])
+            ):
+                line = f"{line}{raw_lines[next_index]}"
+                index = next_index
+        lines.append(line)
+        index += 1
+    return lines
+
+
+def _normalize_objective_answer(section: str, raw: str) -> str:
+    value = str(raw or "").strip()
+    if not value:
+        return ""
+    canonical = _canonical_section(section)
+    if canonical == "judge":
+        truth = truth_value(value)
+        if truth is not None:
+            return "A" if truth else "B"
+    letters = choice_letters(value)
+    if letters:
+        return letters
+    return value.upper()
+
+
+def _extract_objective_answers_from_lines(
+    lines: list[str], section: str, page_number: int
+) -> list[dict[str, Any]]:
+    if not lines:
+        return []
+    canonical = _canonical_section(section)
+    if canonical not in _OBJECTIVE_SECTION_KEYS:
+        return []
+    text = "\n".join(lines)
+    out: list[dict[str, Any]] = []
+    for m in _OBJECTIVE_ANSWER_RE.finditer(text):
+        raw_answer = m.group(2)
+        answer = _normalize_objective_answer(canonical, raw_answer)
+        if not answer:
+            continue
+        out.append(
+            {
+                "section": section,
+                "question_number": m.group(1),
+                "answer": answer,
+                "analysis": "",
+                "page_number": page_number,
+                "answer_source": "text_layer",
+            }
+        )
+    return out
+
+
+def _parse_answer_text_layer(
+    answer_page_texts: list[tuple[int, str]]
+) -> list[dict[str, Any]]:
+    """Parse compact objective answer keys such as `1.×2.√ 3.√` from PDF text."""
+    out: list[dict[str, Any]] = []
+    current_section = ""
+    current_is_objective = False
+    for page_number, text in answer_page_texts:
+        buffer: list[str] = []
+        for line in _answer_text_lines(text):
+            if _CN_SECTION_HEADING_RE.match(line):
+                out.extend(
+                    _extract_objective_answers_from_lines(
+                        buffer, current_section, page_number
+                    )
+                )
+                buffer = []
+                current_section = line
+                current_is_objective = (
+                    _canonical_section(current_section) in _OBJECTIVE_SECTION_KEYS
+                )
+                continue
+            if current_is_objective and line:
+                buffer.append(line)
+        out.extend(
+            _extract_objective_answers_from_lines(
+                buffer, current_section, page_number
+            )
+        )
+    return out
+
+
+def _combine_answer_sources(
+    vision_answers: list[dict[str, Any]],
+    text_answers: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Use text-layer objective keys as authoritative while keeping vision analysis."""
+    combined: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for item in vision_answers:
+        if not isinstance(item, dict):
+            continue
+        key = _normalize_match_key(
+            str(item.get("section") or ""), str(item.get("question_number") or "")
+        )
+        if not key:
+            continue
+        if key not in combined:
+            combined[key] = dict(item)
+            order.append(key)
+    for item in text_answers:
+        if not isinstance(item, dict):
+            continue
+        key = _normalize_match_key(
+            str(item.get("section") or ""), str(item.get("question_number") or "")
+        )
+        if not key:
+            continue
+        if key in combined:
+            existing = combined[key]
+            existing["answer"] = str(item.get("answer") or "").strip()
+            existing["answer_source"] = "text_layer"
+            if not str(existing.get("analysis") or "").strip():
+                existing["analysis"] = str(item.get("analysis") or "").strip()
+        else:
+            combined[key] = dict(item)
+            order.append(key)
+    return [combined[key] for key in order]
+
+
+def _add_answer_warning(question: dict[str, Any], message: str) -> None:
+    warnings = question.get("warnings")
+    if not isinstance(warnings, list):
+        warnings = []
+    if message not in warnings:
+        warnings.append(message)
+    question["warnings"] = warnings
+
+
+def _merge_two_stage_answers(
+    questions: list[dict[str, Any]],
+    answers: list[dict[str, Any]],
+) -> None:
+    """Attach answers by section + number; never cross-match different sections."""
+    by_full: dict[str, dict[str, Any]] = {}
+    by_num: dict[str, list[dict[str, Any]]] = {}
+    for a in answers:
+        if not isinstance(a, dict):
+            continue
+        sec = str(a.get("section") or "")
+        qnum = str(a.get("question_number") or "")
+        fk = _normalize_match_key(sec, qnum)
+        nk = _normalize_match_key("", qnum)
+        if fk:
+            by_full.setdefault(fk, a)
+        if nk:
+            by_num.setdefault(nk, []).append(a)
+
+    for q in questions:
+        if str(q.get("answer") or "").strip():
+            q.setdefault("answer_matched", True)
+            continue
+        q_section = str(q.get("section") or "")
+        q_section_canonical = _canonical_section(q_section)
+        fk = _normalize_match_key(
+            q_section, str(q.get("question_number") or "")
+        )
+        nk = _normalize_match_key("", str(q.get("question_number") or ""))
+        if q_section_canonical:
+            # A question with a known section must match that same section.
+            # Falling back to a global question number can steal an answer from
+            # another section (e.g. judge #5 <- fill #5).
+            hit = by_full.get(fk) if fk else None
+        else:
+            hit = None
+            candidates = by_num.get(nk, []) if nk else []
+            if (
+                len(candidates) == 1
+                and not _canonical_section(str(candidates[0].get("section") or ""))
+            ):
+                hit = candidates[0]
+        if hit is not None:
+            q["answer"] = str(hit.get("answer") or "").strip()
+            if not str(q.get("analysis") or "").strip():
+                q["analysis"] = str(hit.get("analysis") or "").strip()
+            if hit.get("answer_source"):
+                q["answer_source"] = hit["answer_source"]
+            q["answer_matched"] = bool(q["answer"])
+            if not q["answer_matched"]:
+                _add_answer_warning(q, UNMATCHED_ANSWER_WARNING)
+        else:
+            q["answer_matched"] = False
+            _add_answer_warning(q, UNMATCHED_ANSWER_WARNING)
+
+
+def parse_exam_images_with_vision(
+    *,
+    label: str,
+    paper_label: str,
+    question_page_images: list[tuple[int, bytes]],
+    answer_page_images: list[tuple[int, bytes]],
+    answer_page_texts: Optional[list[tuple[int, str]]] = None,
+    default_subject: str = "复变函数",
+    model_override: Optional[str] = None,
+    strict_mode: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """
+    Vision-first exam set pairing:
+    Sends ONE exam set's question pages together with its matching answer pages
+    to the vision model so formulas, diagrams, and answers stay accurately paired.
+
+    Returns (raw_question_dicts, meta_dict).
+    """
+    if not question_page_images:
+        return [], {"mode": "empty", "usage": {}}
+
+    client, settings = _build_client()
+    model = (model_override or settings.get("import_model") or "qwen3-vl-flash").strip()
+    max_side = max(1400, int(settings.get("max_image_size", "1200") or 1200))
+    prefer_jpeg = _prefer_jpeg(settings)
+    strict_fields, strict_rules = _strict_prompt_parts(strict_mode)
+
+    q_pages_str = "、".join(f"第{p}页" for p, _ in question_page_images)
+    a_pages_str = "、".join(f"第{p}页" for p, _ in answer_page_images) or "无"
+    has_answers = bool(answer_page_images)
+
+    system_prompt = (
+        "你是电子信息工程专业（电路、模电、数电、数据结构、复变函数等）的试卷视觉数字化专家。"
+        "你会同时看到同一套试卷的【题目页】和【参考答案页】图片。"
+        "请准确识别题干、公式（LaTeX）、选项、配图位置，并严格按大题标题和题号把【参考答案页】中的答案与解析配对到对应题目上。"
+        "严格只输出合法 JSON 对象，不要附加任何解释性文字。"
+    )
+
+    user_prompt = f"""【试卷】{paper_label or label}（编号：{label}）
+【默认学科】{default_subject}
+【题目页】{q_pages_str}
+【参考答案页】{a_pages_str}
+
+请只从【题目页】提取所有题目，并把【参考答案页】中对应的答案与解析按大题/题号匹配到每道题，输出如下 JSON 对象：
+{{
+  "questions": [
+    {{
+      "paper_label": "{paper_label or label}",
+      "section": "大题名称（如 一、选择题 / 二、填空题 / 三、计算题）",
+      "question_number": "题号（如 1 / 2 / 3）",
+      "qtype": "single | multi | fill | short | drawing",
+      "subject": "{default_subject}",
+      "chapter": "识别到的章节或知识点（可空）",
+      "difficulty": 2,
+      "prompt": "完整题干（不含选项，公式用 $...$，代码用 ```c ... ```）",
+      "options": ["A. 选项内容", "B. 选项内容"],
+      "answer": "匹配到的最终答案（单选填单个字母如 A；多选填多个字母如 ABD；填空多空用 || 分隔；未找到留空）",
+      "analysis": "参考答案中的完整解题过程/解析（无过程留空，禁止编造）",
+      "rubric": "",
+      "answer_matched": true,
+      "page_number": 0,
+      "diagram_page": null,
+      "diagram_bbox": null,
+      "tags": []{strict_fields}
+    }}
+  ]
+}}
+
+要求：
+1. {JUDGMENT_JSON_RULE}
+2. {CHOICE_TYPE_RULE}
+3. **严禁把参考答案页里的内容当成新题目提取**；也**严禁按顺序瞎猜配对**。
+4. 如果某道题在参考答案页中找不到明确对应答案，请把 `answer` 和 `analysis` 留空、`answer_matched` 设为 `false`，并在 `warnings` 中写明“未匹配到对应答案，请人工核对”。
+5. 如果题目本身有**电路图、波形图、复平面图、树/图**等配图，请把 `diagram_page` 设为配图所在的页码整数，`diagram_bbox` 设为归一化坐标 `[ymin, xmin, ymax, xmax]`（范围 0~1000）；无配图时都设为 `null`。
+6. `page_number` 填该题题干起始的页码整数（必须来自题目页）。
+{strict_rules}
+"""
+
+    def _usage_dict(resp: Any) -> dict[str, int]:
+        u = getattr(resp, "usage", None)
+        if not u:
+            return {}
+        return {
+            "prompt_tokens": int(getattr(u, "prompt_tokens", 0) or 0),
+            "completion_tokens": int(getattr(u, "completion_tokens", 0) or 0),
+            "total_tokens": int(getattr(u, "total_tokens", 0) or 0),
+        }
+
+    # Use high-recall TWO-STAGE extraction by default:
+    # 1) Extract questions 1 page at a time (prevents Flash models from skipping middle sections!)
+    # 2) Extract answers in small batches (1-2 pages)
+    # 3) Pair strictly by canonical (section, question_number) + detect & retry any missing gaps!
+    q_items: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    def _add_unique(items: list[dict[str, Any]]) -> None:
+        for q in items:
+            if not isinstance(q, dict):
+                continue
+            mk = _normalize_match_key(
+                str(q.get("section") or ""), str(q.get("question_number") or "")
+            )
+            prompt_k = re.sub(r"\s+", "", str(q.get("prompt") or ""))[:40]
+            dedup_k = f"sec:{mk}" if mk else f"p:{prompt_k}"
+            if dedup_k in seen_keys:
+                continue
+            seen_keys.add(dedup_k)
+            q_items.append(q)
+
+    for pno, png in question_page_images:
+        page_qs = _extract_exam_questions_from_single_page(
+            paper_label=paper_label,
+            label=label,
+            page_number=pno,
+            page_png_bytes=png,
+            default_subject=default_subject,
+            client=client,
+            model=model,
+            settings=settings,
+            strict_mode=strict_mode,
+        )
+        _add_unique(page_qs)
+
+    # Gap-detection self-check: if a section starts at e.g. #8 or skips #3, retry once!
+    missing = _detect_missing_question_numbers(q_items)
+    if missing:
+        hint_lines = [
+            f"- {sec} 疑似漏提取了第 {', '.join(str(n) for n in nums)} 题，请只补提取这些遗漏题目！"
+            for sec, nums in missing.items()
+        ]
+        hint_text = "\n".join(hint_lines)
+        for pno, png in question_page_images:
+            try:
+                recovered = _extract_exam_questions_from_single_page(
+                    paper_label=paper_label,
+                    label=label,
+                    page_number=pno,
+                    page_png_bytes=png,
+                    default_subject=default_subject,
+                    client=client,
+                    model=model,
+                    settings=settings,
+                    strict_mode=strict_mode,
+                    missing_hint=hint_text,
+                )
+                _add_unique(recovered)
+            except Exception:
+                pass
+        # Re-check after retry and attach explicit warnings if any gaps still remain
+        remaining = _detect_missing_question_numbers(q_items)
+        if remaining and q_items:
+            gap_summary = "；".join(
+                f"{sec} 缺第 {','.join(str(n) for n in nums)} 题"
+                for sec, nums in remaining.items()
+            )
+            ws = q_items[0].get("warnings")
+            if not isinstance(ws, list):
+                ws = []
+            ws.append(f"本套试卷检测到题号不连续，可能漏题：{gap_summary}，请对照原 PDF 核对。")
+            q_items[0]["warnings"] = ws
+
+    # Keep questions sorted cleanly by section appearance + numeric question number
+    section_order: dict[str, int] = {}
+    for q in q_items:
+        cs = _canonical_section(str(q.get("section") or ""))
+        if cs not in section_order:
+            section_order[cs] = len(section_order)
+    q_items.sort(
+        key=lambda q: (
+            section_order.get(_canonical_section(str(q.get("section") or "")), 99),
+            _extract_int_qnum(str(q.get("question_number") or "")) or 999,
+        )
+    )
+
+    a_items: list[dict[str, Any]] = []
+    if answer_page_images:
+        # Extract general answers/analysis by vision.  Objective sections are
+        # overridden below by the deterministic text-layer answer key.
+        for i in range(0, len(answer_page_images), 2):
+            batch = answer_page_images[i : i + 2]
+            a_items.extend(
+                _extract_answers_from_images(
+                    label, batch, client=client, model=model, settings=settings
+                )
+            )
+    text_answers = _parse_answer_text_layer(answer_page_texts or [])
+    combined_answers = _combine_answer_sources(a_items, text_answers)
+    if combined_answers:
+        _merge_two_stage_answers(q_items, combined_answers)
+
+    return q_items, {
+        "mode": "two_stage_vision_pair",
+        "model": model,
+        "missing_after_retry": _detect_missing_question_numbers(q_items),
+        "text_answer_count": len(text_answers),
+        "usage": {},
+    }
 
 
 def generate_answer_for_question(

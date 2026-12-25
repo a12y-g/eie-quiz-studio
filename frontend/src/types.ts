@@ -123,9 +123,33 @@ export interface DraftImportQuestion {
   image_path: string
   tags: string[]
   page_number?: number
+  paper_label?: string
+  section?: string
+  question_number?: string
+  answer_matched?: boolean
   source_file?: string
   source_quote?: string
   warnings?: string[]
+}
+
+export interface ExamSetInfo {
+  label: string
+  paper_label: string
+  question_pages: number[]
+  answer_pages: number[]
+  matched: boolean
+}
+
+export interface ExamStructureResult {
+  has_exam_pairs: boolean
+  page_count: number
+  has_text_layer: boolean
+  sets: ExamSetInfo[]
+  question_start: number | null
+  question_end: number | null
+  answer_start: number | null
+  answer_end: number | null
+  note: string
 }
 
 export type ImportInspectMode = 'pdf_vision' | 'docx_text' | 'json_direct' | 'zip_backup'
@@ -177,11 +201,13 @@ export type ImportJobStatus =
   | 'failed'
 
 export interface ImportJobTask {
-  kind: 'pdf_vision' | 'pdf_text' | 'docx'
+  kind: 'pdf_vision' | 'pdf_text' | 'docx' | 'pdf_vision_exam'
   file_token: string
   source_name?: string
   start_page?: number
   end_page?: number
+  answer_start_page?: number
+  answer_end_page?: number
   default_subject: string
   strict_mode?: boolean
 }

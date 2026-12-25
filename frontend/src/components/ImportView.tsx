@@ -22,6 +22,7 @@ import {
   type Bank,
   type DefaultFolderInfo,
   type DraftImportQuestion,
+  type ExamStructureResult,
   type FolderScanEntry,
   type FolderScanResult,
   type ImportJob,
@@ -42,7 +43,8 @@ interface ScanConfig {
   subject: string
   startPage: number
   endPage: number
-  parseMode: 'vision' | 'text'
+  parseMode: 'vision' | 'vision_exam' | 'text'
+  parseModeTouched?: boolean
 }
 
 const QUESTION_TYPES: QuestionType[] = ['single', 'multi', 'fill', 'short', 'drawing']
@@ -113,7 +115,7 @@ function defaultPageEnd(pageCount: number): number {
 }
 
 function defaultScanConfig(entry: FolderScanEntry, fallbackSubject: string): ScanConfig {
-  const parseMode: 'vision' | 'text' =
+  const parseMode: 'vision' | 'vision_exam' | 'text' =
     entry.ext === '.pdf' && entry.recommended_mode === 'text' ? 'text' : 'vision'
   return {
     selected: entry.category === 'question_bank',
@@ -173,8 +175,12 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
   const [inspectInfo, setInspectInfo] = useState<ImportInspect | null>(null)
   const [startPage, setStartPage] = useState(1)
   const [endPage, setEndPage] = useState(1)
+  const [answerStartPage, setAnswerStartPage] = useState(1)
+  const [answerEndPage, setAnswerEndPage] = useState(1)
+  const [examStructure, setExamStructure] = useState<ExamStructureResult | null>(null)
+  const [detectingStructure, setDetectingStructure] = useState(false)
   const [restoreAttempts, setRestoreAttempts] = useState(true)
-  const [pdfParseMode, setPdfParseMode] = useState<'vision' | 'text'>('vision')
+  const [pdfParseMode, setPdfParseMode] = useState<'vision' | 'vision_exam' | 'text'>('vision')
   const [strictMode, setStrictMode] = useState<boolean>(true)
 
   const [busy, setBusy] = useState(false)
@@ -376,7 +382,10 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
     try {
       const info = await api.inspectImport(file)
       setInspectInfo(info)
+      setExamStructure(null)
       setStartPage(1)
+      setAnswerStartPage(1)
+      setAnswerEndPage(Math.max(1, info.page_count))
       const textPreferred =
         info.mode === 'pdf_vision' &&
         info.text_fast_available &&
@@ -387,6 +396,9 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
           ? Math.max(1, info.page_count)
           : Math.min(info.page_count, 5),
       )
+      if (info.mode === 'pdf_vision') {
+        void runDetectExamStructure(info.file_token, info.page_count)
+      }
       if (!newBankName) {
         setNewBankName(file.name.replace(/\.[^.]+$/, ''))
       }
@@ -417,6 +429,28 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
     }
   }
 
+  const runDetectExamStructure = async (token: string, pageCount: number) => {
+    setDetectingStructure(true)
+    try {
+      const res = await api.detectExamStructure({ file_token: token })
+      setExamStructure(res)
+      if (res.has_exam_pairs && res.question_start && res.question_end && res.answer_start && res.answer_end) {
+        setStartPage(res.question_start)
+        setEndPage(res.question_end)
+        setAnswerStartPage(res.answer_start)
+        setAnswerEndPage(res.answer_end)
+        setPdfParseMode('vision_exam')
+      } else {
+        setAnswerStartPage(Math.min(pageCount, Math.max(1, Math.ceil(pageCount / 2))))
+        setAnswerEndPage(Math.max(1, pageCount))
+      }
+    } catch {
+      // Keep manual mode available even if structure detection fails
+    } finally {
+      setDetectingStructure(false)
+    }
+  }
+
   const handleRunParse = async () => {
     if (!inspectInfo) return
     if (inspectInfo.mode !== 'pdf_vision' && inspectInfo.mode !== 'docx_text') return
@@ -425,25 +459,50 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
     if (inspectInfo.mode === 'pdf_vision') {
       const s = Math.max(1, Math.min(startPage, inspectInfo.page_count))
       const e = Math.max(s, Math.min(endPage, inspectInfo.page_count))
-      if (
-        e - s + 1 > 30 &&
-        !window.confirm(
-          `将解析 ${e - s + 1} 页 PDF（${pdfParseMode === 'text' ? '快速文本' : '视觉'}模式），会调用 AI 并消耗 Token。\n\n确定继续吗？`,
-        )
-      ) {
-        return
-      }
-      task = {
-        kind:
-          pdfParseMode === 'text' && inspectInfo.text_fast_available
-            ? 'pdf_text'
-            : 'pdf_vision',
-        file_token: inspectInfo.file_token,
-        source_name: inspectInfo.original_name,
-        start_page: s,
-        end_page: e,
-        default_subject: defaultSubject,
-        strict_mode: strictMode,
+      if (pdfParseMode === 'vision_exam') {
+        const aS = Math.max(1, Math.min(answerStartPage, inspectInfo.page_count))
+        const aE = Math.max(aS, Math.min(answerEndPage, inspectInfo.page_count))
+        const totalP = e - s + 1 + (aE - aS + 1)
+        if (
+          totalP > 20 &&
+          !window.confirm(
+            `视觉试卷配对将处理题目页 ${s}-${e} 和答案页 ${aS}-${aE}（共 ${totalP} 页范围），按套发送给视觉模型，会消耗较多 Token。\n\n建议先选 2~3 套验证效果；确定继续吗？`,
+          )
+        ) {
+          return
+        }
+        task = {
+          kind: 'pdf_vision_exam',
+          file_token: inspectInfo.file_token,
+          source_name: inspectInfo.original_name,
+          start_page: s,
+          end_page: e,
+          answer_start_page: aS,
+          answer_end_page: aE,
+          default_subject: defaultSubject,
+          strict_mode: strictMode,
+        }
+      } else {
+        if (
+          e - s + 1 > 30 &&
+          !window.confirm(
+            `将解析 ${e - s + 1} 页 PDF（${pdfParseMode === 'text' ? '快速文本' : '视觉'}模式），会调用 AI 并消耗 Token。\n\n确定继续吗？`,
+          )
+        ) {
+          return
+        }
+        task = {
+          kind:
+            pdfParseMode === 'text' && inspectInfo.text_fast_available
+              ? 'pdf_text'
+              : 'pdf_vision',
+          file_token: inspectInfo.file_token,
+          source_name: inspectInfo.original_name,
+          start_page: s,
+          end_page: e,
+          default_subject: defaultSubject,
+          strict_mode: strictMode,
+        }
       }
     } else {
       task = {
@@ -491,21 +550,14 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
       setMsg({ type: 'err', text: '请先勾选至少一个要解析的文件。' })
       return
     }
-    if (
-      selectedPdfPages > 30 &&
-      !window.confirm(
-        `当前选中文件预计要解析 ${selectedPdfPages} 个 PDF 页面，会调用 AI 模型并消耗 Token。\n\n确定继续吗？`,
-      )
-    ) {
-      return
-    }
-
     setBusy(true)
     setMsg(null)
     setProgressText('')
     setActiveJob(null)
     const tasks: ImportJobTask[] = []
-    let directTotal = 0
+    const directDrafts: DraftImportQuestion[] = []
+    let totalPages = 0
+    let autoPaired = 0
     try {
       for (let fi = 0; fi < selected.length; fi++) {
         const entry = selected[fi]
@@ -517,18 +569,88 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
           const maxPage = Math.max(1, info.page_count)
           const s = Math.max(1, Math.min(cfg.startPage, maxPage))
           const e = Math.max(s, Math.min(cfg.endPage, maxPage))
-          tasks.push({
-            kind:
-              cfg.parseMode === 'text' && info.text_fast_available
-                ? 'pdf_text'
-                : 'pdf_vision',
-            file_token: info.file_token,
-            source_name: entry.name,
-            start_page: s,
-            end_page: e,
-            default_subject: cfg.subject,
-            strict_mode: strictMode,
-          })
+          if (
+            cfg.parseMode === 'text' &&
+            cfg.parseModeTouched &&
+            info.text_fast_available
+          ) {
+            tasks.push({
+              kind: 'pdf_text',
+              file_token: info.file_token,
+              source_name: entry.name,
+              start_page: s,
+              end_page: e,
+              default_subject: cfg.subject,
+              strict_mode: strictMode,
+            })
+            totalPages += e - s + 1
+          } else {
+            let structure: ExamStructureResult | null = null
+            try {
+              structure = await api.detectExamStructure({
+                file_token: info.file_token,
+              })
+            } catch {
+              structure = null
+            }
+            const qStart = structure?.question_start ?? null
+            const qEnd = structure?.question_end ?? null
+            const aStart = structure?.answer_start ?? null
+            const aEnd = structure?.answer_end ?? null
+            if (structure?.has_exam_pairs && qStart && qEnd && aStart && aEnd) {
+              tasks.push({
+                kind: 'pdf_vision_exam',
+                file_token: info.file_token,
+                source_name: entry.name,
+                start_page: qStart,
+                end_page: qEnd,
+                answer_start_page: aStart,
+                answer_end_page: aEnd,
+                default_subject: cfg.subject,
+                strict_mode: strictMode,
+              })
+              totalPages += qEnd - qStart + 1 + (aEnd - aStart + 1)
+              autoPaired += 1
+              setScanConfigs((prev) => {
+                const base = prev[entry.path] || cfg
+                return {
+                  ...prev,
+                  [entry.path]: {
+                    ...base,
+                    parseMode: 'vision_exam',
+                    startPage: qStart,
+                    endPage: qEnd,
+                  },
+                }
+              })
+            } else if (cfg.parseMode === 'vision_exam') {
+              throw new Error(
+                `「${entry.name}」没有检测到可配对的试卷结构，请改用视觉或快速文本解析。`,
+              )
+            } else if (cfg.parseMode === 'text' && info.text_fast_available) {
+              tasks.push({
+                kind: 'pdf_text',
+                file_token: info.file_token,
+                source_name: entry.name,
+                start_page: s,
+                end_page: e,
+                default_subject: cfg.subject,
+                strict_mode: strictMode,
+              })
+              totalPages += e - s + 1
+            } else {
+              tasks.push({
+                kind: 'pdf_vision',
+                file_token: info.file_token,
+                source_name: entry.name,
+                start_page: s,
+                end_page: e,
+                default_subject: cfg.subject,
+                strict_mode: strictMode,
+              })
+              totalPages += e - s + 1
+            }
+          }
         } else if (info.mode === 'docx_text') {
           tasks.push({
             kind: 'docx',
@@ -541,18 +663,36 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
           const withSource = (info.questions || []).map((q) =>
             jsonQuestionToDraft(q, cfg.subject, entry.name),
           )
-          directTotal += withSource.length
-          appendDrafts(withSource)
+          directDrafts.push(...withSource)
         } else {
           throw new Error(`「${entry.name}」的格式暂不支持文件夹解析`)
         }
       }
       setProgressText('')
+      if (totalPages > 30) {
+        const pairNote = autoPaired
+          ? `\n其中有 ${autoPaired} 个文件检测到题答分离，将按试卷配对处理。`
+          : ''
+        if (
+          !window.confirm(
+            `当前任务预计处理 ${totalPages} 个 PDF 页面，会调用 AI 模型并消耗 Token。${pairNote}\n\n确定继续吗？`,
+          )
+        ) {
+          setMsg({ type: 'ok', text: '已取消解析，未调用 AI。' })
+          return
+        }
+      }
+      appendDrafts(directDrafts)
+      const directTotal = directDrafts.length
+      const pairSummary = autoPaired
+        ? `，其中 ${autoPaired} 个文件自动按试卷配对`
+        : ''
       if (tasks.length === 0) {
         setMsg({
           type: 'ok',
           text:
             `已解析 ${selected.length} 个文件，提取 ${directTotal} 道题目并追加到待入库列表` +
+            pairSummary +
             '（重复题干已自动合并），请核对后入库。',
         })
       } else {
@@ -563,6 +703,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
             type: 'err',
             text:
               `解析已取消，已解析的文件共保留 ${total} 道题目草稿` +
+              pairSummary +
               '（重复题干已自动合并），请核对后入库。',
           })
         } else {
@@ -570,6 +711,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
             type: 'ok',
             text:
               `已解析 ${selected.length} 个文件，提取 ${total} 道题目并追加到待入库列表` +
+              pairSummary +
               '（重复题干已自动合并），请核对后入库。',
           })
         }
@@ -786,6 +928,9 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
             <p className="mt-1 text-xs leading-relaxed text-slate-500">
               扫描本地文件夹，根据文件名和正文特征自动区分「题库 / 笔记知识点 / 答案解析」。
               识别完全在本地完成，不调用 AI；只有你勾选的文件才会进入下一步的模型解析。
+            </p>
+            <p className="mt-1 text-xs leading-relaxed text-slate-500">
+              含「前面题目、后面参考答案」结构的 PDF 会自动检测试卷标题，并按套配对答案；识别出的题目和答案会一起进入草稿区。
             </p>
           </div>
         </div>
@@ -1004,12 +1149,19 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                                     disabled={!entry.text_fast_available}
                                     onChange={(e) =>
                                       patchScanConfig(entry, {
-                                        parseMode: e.target.value as 'vision' | 'text',
+                                        parseMode: e.target.value as
+                                          | 'vision'
+                                          | 'vision_exam'
+                                          | 'text',
+                                        parseModeTouched: true,
                                       })
                                     }
                                     className="px-2 py-1 rounded-lg border border-slate-300 bg-white text-xs disabled:opacity-60"
                                   >
                                     <option value="vision">视觉（公式/配图更准）</option>
+                                    <option value="vision_exam">
+                                      视觉试卷配对（自动识别前题后答）
+                                    </option>
                                     <option value="text">快速文本（省 Token）</option>
                                   </select>
                                 </label>
@@ -1017,6 +1169,11 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                               {entry.ext === '.pdf' && cfg.parseMode === 'text' && (
                                 <span className="text-[11px] text-slate-400">
                                   不识别配图；题干和答案分页时请把答案页选进范围
+                                </span>
+                              )}
+                              {entry.ext === '.pdf' && cfg.parseMode === 'vision_exam' && (
+                                <span className="text-[11px] text-slate-400">
+                                  解析前自动按试卷标题切分题目页与答案页
                                 </span>
                               )}
                               {entry.ext !== '.pdf' && (
@@ -1183,11 +1340,12 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                   <select
                     value={pdfParseMode}
                     onChange={(e) =>
-                      setPdfParseMode(e.target.value as 'vision' | 'text')
+                      setPdfParseMode(e.target.value as 'vision' | 'vision_exam' | 'text')
                     }
                     className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-sm"
                   >
-                    <option value="vision">视觉解析（公式/配图更准）</option>
+                    <option value="vision">视觉逐页解析（公式/配图更准）</option>
+                    <option value="vision_exam">视觉试卷配对（前题后答自动配对）</option>
                     <option value="text" disabled={!inspectInfo.text_fast_available}>
                       快速文本（纯文字，省 Token）
                     </option>
@@ -1196,8 +1354,10 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
               )}
 
               {inspectInfo.mode === 'pdf_vision' && (
-                <div className="flex items-center gap-2 text-sm">
-                  <span className="text-slate-600">解析页码：</span>
+                <div className="flex flex-wrap items-center gap-2 text-sm">
+                  <span className="text-slate-600">
+                    {pdfParseMode === 'vision_exam' ? '题目页范围：' : '解析页码：'}
+                  </span>
                   <input
                     type="number"
                     min={1}
@@ -1215,11 +1375,70 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                     onChange={(e) => setEndPage(Number(e.target.value))}
                     className="w-16 px-2 py-1 rounded-lg border border-slate-300 bg-white text-center"
                   />
+                  {pdfParseMode === 'vision_exam' && (
+                    <>
+                      <span className="text-slate-600 ml-2">答案页范围：</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={inspectInfo.page_count}
+                        value={answerStartPage}
+                        onChange={(e) => setAnswerStartPage(Number(e.target.value))}
+                        className="w-16 px-2 py-1 rounded-lg border border-slate-300 bg-white text-center"
+                      />
+                      <span className="text-slate-400">至</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={inspectInfo.page_count}
+                        value={answerEndPage}
+                        onChange={(e) => setAnswerEndPage(Number(e.target.value))}
+                        className="w-16 px-2 py-1 rounded-lg border border-slate-300 bg-white text-center"
+                      />
+                    </>
+                  )}
                   <span className="text-xs text-slate-400">
-                    {pdfParseMode === 'text'
+                    {pdfParseMode === 'vision_exam'
+                      ? `（共 ${inspectInfo.page_count} 页 · 按套配对，支持中途暂停）`
+                      : pdfParseMode === 'text'
                       ? `（共 ${inspectInfo.page_count} 页；题干和答案分页时请把答案页也选进范围）`
                       : `（共 ${inspectInfo.page_count} 页，建议一次 3~5 页以方便校对）`}
                   </span>
+                </div>
+              )}
+
+              {inspectInfo.mode === 'pdf_vision' && pdfParseMode === 'vision_exam' && (
+                <div className="w-full rounded-lg border border-indigo-200 bg-indigo-50/60 px-3 py-2 text-xs text-indigo-900 space-y-1">
+                  {detectingStructure ? (
+                    <div className="flex items-center gap-1.5">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      正在本地检测试卷标题与题答页码结构（不消耗 Token）...
+                    </div>
+                  ) : examStructure ? (
+                    <>
+                      <div className="font-medium">{examStructure.note}</div>
+                      {examStructure.sets.length > 0 && (
+                        <details className="pt-0.5">
+                          <summary className="cursor-pointer text-indigo-700 hover:underline">
+                            查看自动识别到的 {examStructure.sets.length} 套试卷页码分布
+                          </summary>
+                          <div className="mt-1.5 max-h-40 overflow-y-auto grid grid-cols-1 md:grid-cols-2 gap-1 text-[11px] font-mono">
+                            {examStructure.sets.map((s) => (
+                              <div
+                                key={`${s.label}-${s.question_pages.join(',')}`}
+                                className="rounded bg-white/80 px-2 py-1 border border-indigo-100"
+                              >
+                                {s.paper_label}：题 [{s.question_pages.join(',')}] / 答 [
+                                {s.answer_pages.length ? s.answer_pages.join(',') : '未匹配'}]
+                              </div>
+                            ))}
+                          </div>
+                        </details>
+                      )}
+                    </>
+                  ) : (
+                    <div>可手动填写题目页与答案页范围；按套调用视觉模型并支持暂停/继续。</div>
+                  )}
                 </div>
               )}
 
@@ -1257,6 +1476,8 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                   {busy && <Loader2 className="w-4 h-4 animate-spin" />}
                   {inspectInfo.mode === 'pdf_vision' && pdfParseMode === 'text'
                     ? '开始快速文本解析'
+                    : inspectInfo.mode === 'pdf_vision' && pdfParseMode === 'vision_exam'
+                    ? '开始视觉试卷配对'
                     : '开始 AI 识别提取'}
                 </button>
               )}
@@ -1469,6 +1690,22 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                   {d.page_number && (
                     <span className="text-[11px] px-2 py-0.5 rounded bg-slate-100 text-slate-600">
                       第 {d.page_number} 页
+                    </span>
+                  )}
+                  {d.paper_label && (
+                    <span className="text-[11px] px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                      {d.paper_label}
+                      {d.question_number ? ` #${d.question_number}` : ''}
+                    </span>
+                  )}
+                  {d.answer_matched === true && (
+                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">
+                      已配对答案
+                    </span>
+                  )}
+                  {d.answer_matched === false && (
+                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 font-medium">
+                      答案未匹配
                     </span>
                   )}
                   {d.source_file && (

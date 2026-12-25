@@ -5,6 +5,7 @@ import json
 import math
 import re
 import threading
+import time
 import uuid
 import zipfile
 from pathlib import Path
@@ -22,16 +23,19 @@ from bank_detector import scan_folder as scan_question_folder
 from ai_service import (
     ModelOutputTooLong,
     appeal_regrade_submission,
+    extract_exam_sets_with_pages,
     generate_answer_for_question,
     grade_subjective_submission,
     list_available_models,
     parse_docx_text_to_questions,
+    parse_exam_images_with_vision,
     parse_pdf_text_to_questions,
     parse_pdf_text_parse_unit,
     parse_page_image_to_questions,
     parse_page_with_context_to_questions,
     prepare_pdf_text_parse_units,
     test_connection,
+    UNMATCHED_ANSWER_WARNING,
 )
 from db import (
     DRAWINGS_DIR,
@@ -673,12 +677,21 @@ class ParsePdfTextReq(BaseModel):
     strict_mode: bool = True
 
 
+class DetectExamStructureReq(BaseModel):
+    file_token: str
+    start_page: int = 1
+    end_page: Optional[int] = None
+
+
 class ImportJobTask(BaseModel):
-    kind: str  # pdf_vision | pdf_text | docx
+    kind: str  # pdf_vision | pdf_text | docx | pdf_vision_exam
     file_token: str
     source_name: str = ""
     start_page: int = 1
     end_page: Optional[int] = None
+    answer_start_page: Optional[int] = None
+    answer_end_page: Optional[int] = None
+    zoom: float = 2.0
     default_subject: str = "电路"
     strict_mode: bool = True
 
@@ -1630,6 +1643,47 @@ def parse_pdf_page(payload: ParsePageReq):
     }
 
 
+@app.post("/api/imports/detect-exam-structure")
+def detect_exam_structure(payload: DetectExamStructureReq):
+    """Zero-token local text-layer detection of mirrored exam/answer sections."""
+    pdf_path = _safe_upload_path(payload.file_token)
+    try:
+        page_count = get_pdf_page_count(pdf_path)
+        s = max(1, min(payload.start_page, page_count))
+        e = min(page_count, payload.end_page or page_count)
+        if e < s:
+            e = s
+        page_texts = extract_pdf_pages_text(pdf_path, s, e)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"检测试卷结构失败：{e}")
+
+    if not any((t or "").strip() for _, t in page_texts):
+        return {
+            "has_exam_pairs": False,
+            "page_count": page_count,
+            "has_text_layer": False,
+            "sets": [],
+            "question_start": None,
+            "question_end": None,
+            "answer_start": None,
+            "answer_end": None,
+            "note": "未检测到文本层（可能是扫描版 PDF），请手动指定题目页范围与答案页范围。",
+        }
+
+    result = extract_exam_sets_with_pages(page_texts)
+    result["page_count"] = page_count
+    result["has_text_layer"] = True
+    if result["has_exam_pairs"]:
+        result["note"] = (
+            f"已自动识别 {len(result['sets'])} 套试卷："
+            f"题目页 {result['question_start']}–{result['question_end']}，"
+            f"参考答案页 {result['answer_start']}–{result['answer_end']}。"
+        )
+    else:
+        result["note"] = "未检测到「试题（一）/参考答案（一）」成对标题，可手动指定题目页和答案页范围。"
+    return result
+
+
 @app.post("/api/imports/parse-pdf-text")
 def parse_pdf_text(payload: ParsePdfTextReq):
     """Fast text-layer import (no page rendering / no vision tokens)."""
@@ -1940,6 +1994,197 @@ _IMPORT_JOBS: dict[str, ImportJob] = {}
 _IMPORT_JOBS_LOCK = threading.Lock()
 
 
+def _run_vision_exam_job_task(
+    job: ImportJob,
+    task: ImportJobTask,
+    source_name: str,
+) -> bool:
+    """
+    Execute a `pdf_vision_exam` task:
+    - Uses local text layer to split mirrored exam/answer sets with exact page ranges.
+    - Falls back cleanly to manual `(question_pages, answer_pages)` when no headings are detected.
+    - Processes ONE exam set per job checkpoint so pause/resume/cancel work cleanly.
+    """
+    pdf_path = _safe_upload_path(task.file_token)
+    page_count = get_pdf_page_count(pdf_path)
+    q_start = max(1, min(task.start_page, page_count))
+    q_end = min(page_count, task.end_page or page_count)
+    if q_end < q_start:
+        q_end = q_start
+
+    has_manual_answer_range = (
+        task.answer_start_page is not None and task.answer_start_page >= 1
+    )
+    a_start = (
+        max(1, min(task.answer_start_page or 1, page_count))
+        if has_manual_answer_range
+        else None
+    )
+    a_end = (
+        max(a_start, min(task.answer_end_page or page_count, page_count))
+        if a_start is not None
+        else None
+    )
+
+    q_filter = set(range(q_start, q_end + 1))
+    a_filter = set(range(a_start, a_end + 1)) if a_start is not None and a_end is not None else None
+
+    scan_lo = min(q_start, a_start) if a_start is not None else q_start
+    scan_hi = max(q_end, a_end) if a_end is not None else q_end
+    page_texts = extract_pdf_pages_text(pdf_path, scan_lo, scan_hi)
+    page_text_by_no = {int(pno): str(text or "") for pno, text in page_texts}
+    detected = extract_exam_sets_with_pages(
+        page_texts,
+        question_pages_filter=q_filter,
+        answer_pages_filter=a_filter,
+    )
+
+    if detected["has_exam_pairs"] and detected["sets"]:
+        units = detected["sets"]
+    else:
+        units = [
+            {
+                "label": f"{q_start}-{q_end}页",
+                "paper_label": f"手动配对（题 {q_start}-{q_end} 页）",
+                "question_pages": sorted(q_filter),
+                "answer_pages": sorted(a_filter) if a_filter else [],
+                "matched": bool(a_filter),
+            }
+        ]
+
+    job.add_total(len(units))
+    rendered_cache: dict[int, bytes] = {}
+
+    def _get_page_png(pno: int) -> bytes:
+        if pno not in rendered_cache:
+            rendered_cache[pno] = render_pdf_page(pdf_path, pno - 1, zoom=task.zoom)
+        return rendered_cache[pno]
+
+    for idx, unit in enumerate(units, start=1):
+        label = str(unit.get("label") or f"套{idx}")
+        paper_label = str(unit.get("paper_label") or f"试卷（{label}）")
+        q_pages = [int(p) for p in unit.get("question_pages") or [] if 1 <= int(p) <= page_count]
+        a_pages = [int(p) for p in unit.get("answer_pages") or [] if 1 <= int(p) <= page_count]
+        if not q_pages:
+            job.mark_unit_done()
+            continue
+
+        q_desc = f"{q_pages[0]}-{q_pages[-1]}" if len(q_pages) > 1 else f"{q_pages[0]}"
+        a_desc = (
+            f"{a_pages[0]}-{a_pages[-1]}"
+            if len(a_pages) > 1
+            else (f"{a_pages[0]}" if a_pages else "无")
+        )
+        if not job.checkpoint(
+            f"{source_name} 第 {idx}/{len(units)} 套：{paper_label}（题 {q_desc} / 答 {a_desc}）"
+        ):
+            return False
+
+        q_images = [(pno, _get_page_png(pno)) for pno in q_pages]
+        a_images = [(pno, _get_page_png(pno)) for pno in a_pages]
+
+        t0 = time.time()
+        raw_items, meta = parse_exam_images_with_vision(
+            label=label,
+            paper_label=paper_label,
+            question_page_images=q_images,
+            answer_page_images=a_images,
+            answer_page_texts=[(pno, page_text_by_no.get(pno, "")) for pno in a_pages],
+            default_subject=task.default_subject,
+            strict_mode=task.strict_mode,
+        )
+        elapsed = round(time.time() - t0, 1)
+
+        page_png_map = {pno: png for pno, png in q_images}
+        normalized_items: list[dict[str, Any]] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            qtype = str(item.get("qtype", "short")).strip().lower()
+            if qtype not in QUESTION_TYPES:
+                qtype = "short"
+
+            try:
+                pno = int(item.get("page_number") or 0)
+            except (TypeError, ValueError):
+                pno = 0
+            if pno not in page_png_map:
+                pno = q_pages[0]
+
+            try:
+                d_page = int(item.get("diagram_page") or 0)
+            except (TypeError, ValueError):
+                d_page = 0
+            if d_page not in page_png_map:
+                d_page = pno
+
+            bbox = item.get("diagram_bbox")
+            image_path = (
+                crop_normalized_bbox(page_png_map[d_page], bbox)
+                if isinstance(bbox, list) and d_page in page_png_map
+                else None
+            )
+
+            source_quote, warnings, tags = _strict_import_meta(item, task.strict_mode)
+            answer_text = str(item.get("answer") or "").strip()
+            analysis_text = str(item.get("analysis") or "").strip()
+            answer_matched = item.get("answer_matched")
+            if a_pages:
+                if answer_matched is False or not answer_text:
+                    answer_matched = False
+                    if UNMATCHED_ANSWER_WARNING not in warnings:
+                        warnings.append(UNMATCHED_ANSWER_WARNING)
+                    if "待核查" not in tags:
+                        tags.append("待核查")
+                else:
+                    answer_matched = True
+            else:
+                answer_matched = False
+
+            q_paper_label = str(item.get("paper_label") or paper_label).strip()
+            if q_paper_label and q_paper_label not in tags:
+                tags.append(q_paper_label)
+
+            chapter_val = str(item.get("chapter") or "").strip()
+            section_val = str(item.get("section") or "").strip()
+            if not chapter_val and section_val:
+                chapter_val = f"{q_paper_label} · {section_val}" if q_paper_label else section_val
+
+            normalized_item = {
+                "qtype": qtype,
+                "subject": str(item.get("subject") or task.default_subject).strip(),
+                "chapter": chapter_val,
+                "difficulty": int(item.get("difficulty") or 2),
+                "prompt": str(item.get("prompt") or "").strip(),
+                "options": item.get("options") if isinstance(item.get("options"), list) else [],
+                "answer": answer_text,
+                "analysis": analysis_text,
+                "rubric": str(item.get("rubric") or "").strip(),
+                "image_path": image_path or "",
+                "tags": tags,
+                "source_quote": source_quote,
+                "warnings": warnings,
+                "page_number": pno,
+                "paper_label": q_paper_label,
+                "section": section_val,
+                "question_number": str(item.get("question_number") or "").strip(),
+                "answer_matched": answer_matched,
+                "source_file": source_name,
+            }
+            normalize_judgment_question(normalized_item)
+            normalize_multi_select_question(normalized_item)
+            normalized_items.append(normalized_item)
+
+        job.add_questions(normalized_items)
+        job.mark_unit_done()
+        if len(rendered_cache) > 16:
+            keep = set(q_pages[-2:] + a_pages[-2:])
+            rendered_cache = {k: v for k, v in rendered_cache.items() if k in keep}
+        _ = (elapsed, meta)
+
+    return True
+
+
 def _run_import_job(job: ImportJob) -> None:
     try:
         if not job.start():
@@ -2024,6 +2269,9 @@ def _run_import_job(job: ImportJob) -> None:
                         )
                     )
                     job.mark_unit_done()
+            elif task.kind == "pdf_vision_exam":
+                if not _run_vision_exam_job_task(job, task, source_name):
+                    return
             elif task.kind == "docx":
                 job.add_total(1)
                 if not job.checkpoint(f"{source_name} Word 文档"):
@@ -2063,7 +2311,7 @@ def _get_import_job(job_id: str) -> ImportJob:
 def start_import_job(payload: ImportJobReq):
     if not payload.tasks:
         raise HTTPException(status_code=400, detail="没有可执行的导入任务。")
-    allowed = {"pdf_vision", "pdf_text", "docx"}
+    allowed = {"pdf_vision", "pdf_text", "docx", "pdf_vision_exam"}
     for task in payload.tasks:
         if task.kind not in allowed:
             raise HTTPException(
