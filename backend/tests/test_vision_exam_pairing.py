@@ -1,11 +1,16 @@
+import json
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import ai_service
 from ai_service import (
     _canonical_section,
     _combine_answer_sources,
     _detect_missing_question_numbers,
     _merge_two_stage_answers,
     _parse_answer_text_layer,
+    review_question_with_context,
     extract_exam_sets_with_pages,
 )
 
@@ -161,6 +166,72 @@ class VisionExamPairingTests(unittest.TestCase):
         _merge_two_stage_answers(questions, answers)
         self.assertEqual(questions[0]["answer"], "")
         self.assertFalse(questions[0]["answer_matched"])
+
+    def test_review_question_with_context_returns_suggestion(self):
+        raw = json.dumps(
+            {
+                "question": {
+                    "qtype": "single",
+                    "paper_label": "复变函数考试试题（五）",
+                    "section": "一、判断题",
+                    "question_number": "9",
+                    "prompt": "若 $z_0$ 是 $f(z)$ 的一级极点，则它是 $1/f(z)$ 的可去奇点。",
+                    "options": ["A. 对", "B. 错"],
+                    "source_quote": "若 z0 是 f(z) 的一级极点",
+                    "warnings": [],
+                    "complete": True,
+                }
+            },
+            ensure_ascii=False,
+        )
+        fake_response = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content=raw),
+                    finish_reason="stop",
+                )
+            ]
+        )
+        with (
+            patch.object(
+                ai_service,
+                "_build_client",
+                return_value=(
+                    object(),
+                    {
+                        "import_model": "fake-vision",
+                        "max_image_size": "1200",
+                        "image_format": "jpeg",
+                        "fast_mode": "1",
+                    },
+                ),
+            ),
+            patch.object(
+                ai_service,
+                "_bytes_to_data_url",
+                return_value="data:image/png;base64,ZmFrZQ==",
+            ),
+            patch.object(
+                ai_service,
+                "_create_chat_completion",
+                return_value=fake_response,
+            ),
+        ):
+            result = review_question_with_context(
+                target_id="draft-1",
+                target_paper_label="复变函数考试试题（五）",
+                target_section="一、判断题",
+                target_question_number="9",
+                target_prompt="若 $z_0$ 是 $f(z)$ 的一级极点，则",
+                target_qtype="single",
+                page_images=[(6, b"fake"), (7, b"fake"), (8, b"fake")],
+                target_page=7,
+            )
+        self.assertEqual(result["target_id"], "draft-1")
+        self.assertEqual(result["prompt"], "若 $z_0$ 是 $f(z)$ 的一级极点，则它是 $1/f(z)$ 的可去奇点。")
+        self.assertEqual(result["warnings"], [])
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["options"], ["A. 对", "B. 错"])
 
     def test_section_canonicalization_and_cross_punctuation_merge(self):
         self.assertEqual(_canonical_section("一、判断题（20 分）："), "judge")

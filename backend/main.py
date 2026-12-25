@@ -34,6 +34,7 @@ from ai_service import (
     parse_page_image_to_questions,
     parse_page_with_context_to_questions,
     prepare_pdf_text_parse_units,
+    review_question_with_context,
     test_connection,
     UNMATCHED_ANSWER_WARNING,
 )
@@ -684,7 +685,7 @@ class DetectExamStructureReq(BaseModel):
 
 
 class ImportJobTask(BaseModel):
-    kind: str  # pdf_vision | pdf_text | docx | pdf_vision_exam
+    kind: str  # pdf_vision | pdf_text | docx | pdf_vision_exam | pdf_vision_review
     file_token: str
     source_name: str = ""
     start_page: int = 1
@@ -694,6 +695,15 @@ class ImportJobTask(BaseModel):
     zoom: float = 2.0
     default_subject: str = "电路"
     strict_mode: bool = True
+    target_id: str = ""
+    target_paper_label: str = ""
+    target_section: str = ""
+    target_question_number: str = ""
+    target_prompt: str = ""
+    target_qtype: str = ""
+    target_options: list[str] = []
+    context_before: int = 1
+    context_after: int = 1
 
 
 class ImportJobReq(BaseModel):
@@ -2170,6 +2180,7 @@ def _run_vision_exam_job_task(
                 "question_number": str(item.get("question_number") or "").strip(),
                 "answer_matched": answer_matched,
                 "source_file": source_name,
+                "source_token": task.file_token,
             }
             normalize_judgment_question(normalized_item)
             normalize_multi_select_question(normalized_item)
@@ -2221,10 +2232,65 @@ def _run_import_job(job: ImportJob) -> None:
                             context_pages=context_pages,
                         )
                     )
-                    job.add_questions(
-                        _with_source_file(result.get("questions", []), source_name)
+                    vision_questions = _with_source_file(
+                        result.get("questions", []), source_name
                     )
+                    for question in vision_questions:
+                        question["source_token"] = task.file_token
+                    job.add_questions(vision_questions)
                     job.mark_unit_done()
+            elif task.kind == "pdf_vision_review":
+                job.add_total(1)
+                target_id = task.target_id or (
+                    f"{task.file_token}:{task.start_page}:"
+                    f"{task.target_section}:{task.target_question_number}"
+                )
+                label = (
+                    f"{source_name} AI复查 "
+                    f"{task.target_paper_label or ''} "
+                    f"{task.target_section or ''} "
+                    f"#{task.target_question_number or ''}"
+                ).strip()
+                if not job.checkpoint(label):
+                    return
+                try:
+                    pdf_path = _safe_upload_path(task.file_token)
+                    page_count = get_pdf_page_count(pdf_path)
+                    target_page = max(1, min(task.start_page, page_count))
+                    before = max(0, int(task.context_before or 0))
+                    after = max(0, int(task.context_after or 0))
+                    first_page = max(1, target_page - before)
+                    last_page = min(page_count, target_page + after)
+                    page_images = [
+                        (page_number, render_pdf_page(pdf_path, page_number - 1, zoom=task.zoom))
+                        for page_number in range(first_page, last_page + 1)
+                    ]
+                    suggestion = review_question_with_context(
+                        target_id=target_id,
+                        target_paper_label=task.target_paper_label,
+                        target_section=task.target_section,
+                        target_question_number=task.target_question_number,
+                        target_prompt=task.target_prompt,
+                        target_qtype=task.target_qtype,
+                        target_options=task.target_options,
+                        page_images=page_images,
+                        target_page=target_page,
+                        default_subject=task.default_subject,
+                        strict_mode=task.strict_mode,
+                    )
+                    suggestion["target_id"] = target_id
+                    job.add_questions([suggestion])
+                except Exception as e:
+                    job.add_questions(
+                        [
+                            {
+                                "target_id": target_id,
+                                "review_error": str(e),
+                                "warnings": [],
+                            }
+                        ]
+                    )
+                job.mark_unit_done()
             elif task.kind == "pdf_text":
                 pdf_path = _safe_upload_path(task.file_token)
                 page_texts = extract_pdf_pages_text(
@@ -2311,7 +2377,7 @@ def _get_import_job(job_id: str) -> ImportJob:
 def start_import_job(payload: ImportJobReq):
     if not payload.tasks:
         raise HTTPException(status_code=400, detail="没有可执行的导入任务。")
-    allowed = {"pdf_vision", "pdf_text", "docx", "pdf_vision_exam"}
+    allowed = {"pdf_vision", "pdf_text", "docx", "pdf_vision_exam", "pdf_vision_review"}
     for task in payload.tasks:
         if task.kind not in allowed:
             raise HTTPException(

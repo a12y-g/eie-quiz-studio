@@ -29,6 +29,7 @@ import {
   type ImportJobTask,
   type ImportInspect,
   type QuestionType,
+  type ReviewSuggestion,
   type ScanCategory,
 } from '../types'
 
@@ -224,7 +225,11 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
 
   const [busy, setBusy] = useState(false)
   const [progressText, setProgressText] = useState('')
-  const [activeJob, setActiveJob] = useState<ImportJob | null>(null)
+  const [activeJob, setActiveJob] = useState<ImportJob<any> | null>(null)
+  const [jobPurpose, setJobPurpose] = useState<'import' | 'review'>('import')
+  const [reviewSuggestions, setReviewSuggestions] = useState<
+    Record<string, ReviewSuggestion>
+  >({})
   const [drafts, setDrafts] = useState<DraftImportQuestion[]>([])
   const [draftFilter, setDraftFilter] = useState<DraftFilter>('all')
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
@@ -238,6 +243,12 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
   const [scanResult, setScanResult] = useState<FolderScanResult | null>(null)
   const [scanConfigs, setScanConfigs] = useState<Record<string, ScanConfig>>({})
   const autoScannedRef = useRef(false)
+  const draftIdRef = useRef(0)
+
+  const nextDraftId = () => {
+    draftIdRef.current += 1
+    return `draft-${Date.now()}-${draftIdRef.current}`
+  }
 
   const appendDrafts = (incoming: DraftImportQuestion[]) => {
     if (!incoming.length) return
@@ -248,7 +259,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
         const key = promptKey(q.prompt)
         if (!key || seen.has(key)) continue
         seen.add(key)
-        next.push(q)
+        next.push(q.draft_id ? q : { ...q, draft_id: nextDraftId() })
       }
       return next
     })
@@ -257,6 +268,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
   const runImportJob = async (
     tasks: ImportJobTask[],
   ): Promise<{ status: 'done' | 'cancelled'; total: number }> => {
+    setJobPurpose('import')
     const started = await api.startImportJob(tasks)
     setActiveJob(started)
     let appended = 0
@@ -277,6 +289,162 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
       if (state.status === 'cancelled') {
         return { status: 'cancelled', total: appended }
       }
+    }
+  }
+
+  const mergeReviewSuggestions = (items: ReviewSuggestion[]) => {
+    if (!items.length) return
+    setReviewSuggestions((prev) => {
+      const next = { ...prev }
+      for (const suggestion of items) {
+        if (suggestion.target_id) {
+          next[suggestion.target_id] = suggestion
+        }
+      }
+      return next
+    })
+  }
+
+  const runReviewJob = async (
+    tasks: ImportJobTask[],
+  ): Promise<{ status: 'done' | 'cancelled'; total: number }> => {
+    setJobPurpose('review')
+    const started = await api.startImportJob<ReviewSuggestion>(tasks)
+    setActiveJob(started)
+    let appended = 0
+    const collected: ReviewSuggestion[] = []
+    while (true) {
+      await sleep(800)
+      const state = await api.getImportJob<ReviewSuggestion>(started.id, appended)
+      setActiveJob(state)
+      if (state.questions.length > 0) {
+        collected.push(...state.questions)
+      }
+      appended = state.question_count
+      if (state.status === 'done') {
+        mergeReviewSuggestions(collected)
+        return { status: 'done', total: appended }
+      }
+      if (state.status === 'failed') {
+        mergeReviewSuggestions(collected)
+        throw new Error(state.error || 'AI 复查任务失败')
+      }
+      if (state.status === 'cancelled') {
+        mergeReviewSuggestions(collected)
+        return { status: 'cancelled', total: appended }
+      }
+    }
+  }
+
+  const canAiReviewDraft = (draft: DraftImportQuestion) =>
+    Boolean(draft.source_token && draft.page_number && draft.draft_id)
+
+  const buildReviewTask = (draft: DraftImportQuestion): ImportJobTask | null => {
+    if (!canAiReviewDraft(draft)) return null
+    return {
+      kind: 'pdf_vision_review',
+      file_token: draft.source_token as string,
+      source_name: draft.source_file || '',
+      start_page: draft.page_number as number,
+      target_id: draft.draft_id as string,
+      target_paper_label: draft.paper_label || '',
+      target_section: draft.section || '',
+      target_question_number: draft.question_number || '',
+      target_prompt: draft.prompt || '',
+      target_qtype: draft.qtype || '',
+      target_options: draft.options || [],
+      context_before: 1,
+      context_after: 1,
+      default_subject: draft.subject || defaultSubject,
+      strict_mode: strictMode,
+    }
+  }
+
+  const handleReviewDraft = async (idx: number) => {
+    if (busy) return
+    const draft = drafts[idx]
+    if (!draft) return
+    const task = buildReviewTask(draft)
+    if (!task) {
+      setMsg({
+        type: 'err',
+        text: '这道题缺少源文件页码信息，无法 AI 复查；请重新导入原文件后再试。',
+      })
+      return
+    }
+    setBusy(true)
+    setMsg(null)
+    setProgressText('')
+    try {
+      const result = await runReviewJob([task])
+      setMsg({
+        type: result.status === 'cancelled' ? 'err' : 'ok',
+        text:
+          result.status === 'cancelled'
+            ? 'AI 复查已取消，已保留部分结果（如有）。'
+            : 'AI 复查完成，建议已显示在题目卡片中，请对比后选择「采用建议」或「忽略」。',
+      })
+    } catch (e: any) {
+      const m = String(e.message || e)
+      setMsg({ type: 'err', text: m })
+      if (m.includes('API Key')) onNeedSettings?.()
+    } finally {
+      setBusy(false)
+      setProgressText('')
+      setActiveJob(null)
+    }
+  }
+
+  const handleReviewTruncated = async () => {
+    if (busy) return
+    const reviewTasks: ImportJobTask[] = []
+    let skipped = 0
+    for (const draft of drafts) {
+      if (!getDraftIssueInfo(draft).truncated) continue
+      const task = buildReviewTask(draft)
+      if (task) reviewTasks.push(task)
+      else skipped += 1
+    }
+    if (reviewTasks.length === 0) {
+      setMsg({
+        type: 'err',
+        text:
+          skipped > 0
+            ? `这 ${skipped} 道截断题缺少源文件页码信息；重新导入原文件后才能 AI 复查。`
+            : '当前没有需要 AI 复查的内容不完整题。',
+      })
+      return
+    }
+    if (
+      !window.confirm(
+        `将用 AI 复查 ${reviewTasks.length} 道内容不完整题；每道会发送相邻页图片，` +
+          '会消耗 Token。\n\n建议先确认，再逐条对比 AI 建议。' +
+          (skipped > 0 ? `\n另有 ${skipped} 道旧草稿缺少源文件信息，会跳过。` : '') +
+          '\n\n确定继续吗？',
+      )
+    ) {
+      return
+    }
+    setBusy(true)
+    setMsg(null)
+    setProgressText('')
+    try {
+      const result = await runReviewJob(reviewTasks)
+      setMsg({
+        type: result.status === 'cancelled' ? 'err' : 'ok',
+        text:
+          result.status === 'cancelled'
+            ? 'AI 复查已取消，已保留部分结果（如有）。'
+            : `AI 复查完成，共 ${reviewTasks.length} 道；建议已显示在对应题目卡片中，请逐条对比后决定是否采用。`,
+      })
+    } catch (e: any) {
+      const m = String(e.message || e)
+      setMsg({ type: 'err', text: m })
+      if (m.includes('API Key')) onNeedSettings?.()
+    } finally {
+      setBusy(false)
+      setProgressText('')
+      setActiveJob(null)
     }
   }
 
@@ -773,14 +941,25 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
     const importIssueEntries = drafts.map(getDraftIssueInfo)
     const importIssueCount = importIssueEntries.filter((info) => info.issue).length
     const importReviewCount = importIssueEntries.filter((info) => info.review).length
-    if (
-      importIssueCount > 0 &&
-      !window.confirm(
-        `还有 ${importIssueCount} 道题目带有待核查、警告或答案未匹配（其中待核查 ${importReviewCount} 道）。\n\n` +
-          '建议先用「只看有问题」筛选并逐题核对。\n\n仍然确认全部入库吗？',
-      )
-    ) {
-      return
+    const pendingSuggestionCount = drafts.filter(
+      (draft) => draft.draft_id && reviewSuggestions[draft.draft_id],
+    ).length
+    if (importIssueCount > 0 || pendingSuggestionCount > 0) {
+      const messages: string[] = []
+      if (importIssueCount > 0) {
+        messages.push(
+          `还有 ${importIssueCount} 道题目带有待核查、警告或答案未匹配（其中待核查 ${importReviewCount} 道）。`,
+        )
+      }
+      if (pendingSuggestionCount > 0) {
+        messages.push(
+          `还有 ${pendingSuggestionCount} 条 AI 复查建议尚未采用或忽略。`,
+        )
+      }
+      messages.push('建议先用「只看有问题」筛选并逐题核对。')
+      if (!window.confirm(`${messages.join('\n')}\n\n仍然确认全部入库吗？`)) {
+        return
+      }
     }
     setBusy(true)
     setMsg(null)
@@ -822,6 +1001,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
       setMsg({ type: 'ok', text })
       setDrafts([])
       setDraftFilter('all')
+      setReviewSuggestions({})
       setInspectInfo(null)
       if (createdNewBank) setTargetBankId(String(bankIdNum))
       onImported()
@@ -889,10 +1069,20 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
   }
 
   const removeDraft = (idx: number) => {
+    const targetId = drafts[idx]?.draft_id
     setDrafts((prev) => prev.filter((_, i) => i !== idx))
+    if (targetId) {
+      setReviewSuggestions((prev) => {
+        if (!(targetId in prev)) return prev
+        const next = { ...prev }
+        delete next[targetId]
+        return next
+      })
+    }
   }
 
   const markDraftReviewed = (idx: number) => {
+    const targetId = drafts[idx]?.draft_id
     setDrafts((prev) =>
       prev.map((d, i) =>
         i === idx
@@ -902,8 +1092,84 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
               warnings: [],
             }
           : d,
-      ),
+        ),
     )
+    if (targetId) {
+      setReviewSuggestions((prev) => {
+        if (!(targetId in prev)) return prev
+        const next = { ...prev }
+        delete next[targetId]
+        return next
+      })
+    }
+  }
+
+  const dismissReviewSuggestion = (targetId: string | undefined) => {
+    if (!targetId) return
+    setReviewSuggestions((prev) => {
+      if (!(targetId in prev)) return prev
+      const next = { ...prev }
+      delete next[targetId]
+      return next
+    })
+  }
+
+  const applyReviewSuggestion = (idx: number) => {
+    const draft = drafts[idx]
+    const targetId = draft?.draft_id
+    if (!targetId) return
+    const suggestion = reviewSuggestions[targetId]
+    if (!suggestion || suggestion.review_error) return
+    setDrafts((prev) =>
+      prev.map((item, i) => {
+        if (i !== idx) return item
+        const next = { ...item }
+        if (suggestion.qtype && QUESTION_TYPES.includes(suggestion.qtype)) {
+          next.qtype = suggestion.qtype
+        }
+        if (typeof suggestion.prompt === 'string' && suggestion.prompt.trim()) {
+          next.prompt = suggestion.prompt
+        }
+        if (Array.isArray(suggestion.options) && suggestion.options.length > 0) {
+          next.options = suggestion.options
+        }
+        if (
+          typeof suggestion.source_quote === 'string' &&
+          suggestion.source_quote.trim()
+        ) {
+          next.source_quote = suggestion.source_quote
+        }
+        if (typeof suggestion.section === 'string' && suggestion.section.trim()) {
+          next.section = suggestion.section
+        }
+        if (
+          typeof suggestion.paper_label === 'string' &&
+          suggestion.paper_label.trim()
+        ) {
+          next.paper_label = suggestion.paper_label
+        }
+        if (
+          typeof suggestion.question_number === 'string' &&
+          suggestion.question_number.trim()
+        ) {
+          next.question_number = suggestion.question_number
+        }
+        const nextWarnings = Array.isArray(suggestion.warnings)
+          ? suggestion.warnings
+          : []
+        next.warnings = nextWarnings
+        const resolved =
+          suggestion.complete !== false && nextWarnings.length === 0
+        const nextTags = [...(next.tags || [])]
+        if (resolved) {
+          next.tags = nextTags.filter((tag) => tag !== '待核查')
+        } else if (!nextTags.includes('待核查')) {
+          next.tags = [...nextTags, '待核查']
+        }
+        return next
+      }),
+    )
+    dismissReviewSuggestion(targetId)
   }
 
   const draftSubjects = Array.from(new Set(drafts.map((d) => d.subject).filter(Boolean)))
@@ -925,6 +1191,13 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
   )
   const otherWarningCount = draftIssueEntries.filter(
     (entry) => entry.info.warned && !entry.info.truncated && !entry.info.unmatched,
+  ).length
+  const reviewableTruncatedCount = draftIssueEntries.filter(
+    (entry) => entry.info.truncated && canAiReviewDraft(entry.draft),
+  ).length
+  const pendingSuggestionCount = draftIssueEntries.filter(
+    (entry) =>
+      entry.draft.draft_id && reviewSuggestions[entry.draft.draft_id],
   ).length
   const visibleDraftEntries = draftIssueEntries.filter((entry) =>
     draftMatchesFilter(entry.info, draftFilter),
@@ -960,7 +1233,8 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
               ) : (
                 <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
               )}
-              批量解析任务 · {importJobStatusLabel(activeJob.status)}
+              {jobPurpose === 'review' ? 'AI 复查任务' : '批量解析任务'} ·{' '}
+              {importJobStatusLabel(activeJob.status)}
             </div>
             <span className="text-xs text-slate-600">
               {activeJob.current || '正在准备解析内容...'}
@@ -969,7 +1243,9 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
               {activeJob.total > 0
                 ? `${activeJob.done} / ${activeJob.total} 单元`
                 : '正在估算工作量'}
-              {` · 已提取 ${activeJob.question_count} 道题`}
+              {jobPurpose === 'review'
+                ? ` · 已生成 ${activeJob.question_count} 条建议`
+                : ` · 已提取 ${activeJob.question_count} 道题`}
             </span>
             <div className="ml-auto flex flex-wrap items-center gap-2">
               {activeJob.status === 'paused' ? (
@@ -1717,6 +1993,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                   setDrafts((prev) => [
                     ...prev,
                     {
+                      draft_id: nextDraftId(),
                       qtype: 'short',
                       subject: defaultSubject,
                       chapter: '',
@@ -1741,6 +2018,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                   if (window.confirm(`确定清空这 ${drafts.length} 道待入库题目吗？`)) {
                     setDrafts([])
                     setDraftFilter('all')
+                    setReviewSuggestions({})
                   }
                 }}
                 disabled={busy}
@@ -1780,6 +2058,22 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
               <span className="text-[11px] px-2 py-0.5 rounded-full border border-rose-200 bg-rose-50 text-rose-700 font-medium">
                 有问题 {draftIssueCounts.issue} 道
               </span>
+              {reviewableTruncatedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={handleReviewTruncated}
+                  disabled={busy}
+                  title="只复查内容不完整/截断的题目；每道会发送上一页、当前页、下一页给视觉模型"
+                  className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-medium disabled:opacity-50"
+                >
+                  AI 复查截断题 {reviewableTruncatedCount}
+                </button>
+              )}
+              {pendingSuggestionCount > 0 && (
+                <span className="text-[11px] px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700 font-medium">
+                  AI 复查结果待处理 {pendingSuggestionCount} 条
+                </span>
+              )}
               {draftIssueCounts.issue === 0 && (
                 <span className="text-xs text-emerald-700">
                   当前草稿没有待核查或警告题
@@ -1813,6 +2107,11 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
             {draftIssueCounts.issue > 0 && (
               <div className="mt-1.5 text-[11px] text-amber-800">
                 点击「只看有问题」后逐题核对；确认无误可点卡片右上角「已核查」移除提示。
+                {reviewableTruncatedCount > 0 &&
+                  ' 内容被截断的题可用「AI 复查截断题」对照相邻页生成建议，再决定是否采用。'}
+                {draftIssueCounts.truncated > 0 &&
+                  reviewableTruncatedCount === 0 &&
+                  ' 当前截断题缺少源文件页码信息；重新导入原文件后才能 AI 复查。'}
               </div>
             )}
           </div>
@@ -1850,7 +2149,15 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
             </div>
           )}
 
-          {visibleDraftEntries.map(({ draft: d, index: idx }) => (
+          {visibleDraftEntries.map(({ draft: d, index: idx }) => {
+            const draftIssue = getDraftIssueInfo(d)
+            const reviewSuggestion = d.draft_id
+              ? reviewSuggestions[d.draft_id]
+              : undefined
+            const reviewWarnings = Array.isArray(reviewSuggestion?.warnings)
+              ? reviewSuggestion.warnings
+              : []
+            return (
             <div key={idx} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
@@ -1910,6 +2217,19 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                   </select>
                 </div>
                 <div className="flex items-center gap-1.5">
+                  {draftIssue.truncated &&
+                    canAiReviewDraft(d) &&
+                    !reviewSuggestion && (
+                      <button
+                        type="button"
+                        onClick={() => handleReviewDraft(idx)}
+                        disabled={busy}
+                        title="用 AI 对照上一页、当前页、下一页补全这道被截断的题；结果先作为建议，不会直接覆盖"
+                        className="text-xs text-indigo-700 hover:bg-indigo-50 px-2 py-1 rounded-lg flex items-center gap-1 disabled:opacity-50"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" /> AI复查
+                      </button>
+                    )}
                   {(d.tags?.includes('待核查') || (d.warnings?.length || 0) > 0) && (
                     <button
                       type="button"
@@ -1943,6 +2263,84 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                       </li>
                     ))}
                   </ul>
+                </div>
+              )}
+
+              {reviewSuggestion && (
+                <div className="rounded-xl border border-indigo-200 bg-indigo-50/80 px-3.5 py-3 text-xs text-slate-700 space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                    <span className="font-semibold text-indigo-900">AI 复查建议</span>
+                    {reviewSuggestion.review_error ? (
+                      <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
+                        复查失败
+                      </span>
+                    ) : reviewSuggestion.complete === false ||
+                      reviewWarnings.length > 0 ? (
+                      <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
+                        仍不完整/仍有提示
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        AI 认为已补全
+                      </span>
+                    )}
+                    <span className="text-slate-400">
+                      只作建议，不会自动覆盖
+                    </span>
+                  </div>
+                  {reviewSuggestion.review_error ? (
+                    <div className="rounded-lg border border-rose-200 bg-white/70 p-2 text-rose-700 break-words">
+                      AI 复查未成功：{reviewSuggestion.review_error}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="text-slate-500">原题干</div>
+                      <div className="rounded-lg border border-slate-200 bg-white/70 p-2 whitespace-pre-wrap break-words">
+                        {d.prompt || '（空）'}
+                      </div>
+                      <div className="text-slate-500">AI 补全后</div>
+                      <div className="rounded-lg border border-indigo-200 bg-white p-2 whitespace-pre-wrap break-words">
+                        {reviewSuggestion.prompt || '（空）'}
+                      </div>
+                      {Array.isArray(reviewSuggestion.options) &&
+                        reviewSuggestion.options.length > 0 && (
+                          <div>
+                            <span className="text-slate-500">建议选项：</span>
+                            <span className="break-words">
+                              {reviewSuggestion.options.join('；')}
+                            </span>
+                          </div>
+                        )}
+                      {reviewWarnings.length > 0 && (
+                        <ul className="list-disc pl-4 space-y-1 text-amber-800">
+                          {reviewWarnings.map((warning, warningIndex) => (
+                            <li key={warningIndex} className="break-words">
+                              {warning}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </>
+                  )}
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    {!reviewSuggestion.review_error && (
+                      <button
+                        type="button"
+                        onClick={() => applyReviewSuggestion(idx)}
+                        className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-medium"
+                      >
+                        采用建议
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => dismissReviewSuggestion(d.draft_id)}
+                      className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-50 border border-slate-200 text-slate-600 text-[11px]"
+                    >
+                      忽略
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -2052,7 +2450,8 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                 </div>
               </details>
             </div>
-          ))}
+            )
+          })}
         </div>
       )}
     </div>

@@ -1881,6 +1881,149 @@ def parse_exam_images_with_vision(
     }
 
 
+def review_question_with_context(
+    *,
+    target_id: str = "",
+    target_paper_label: str = "",
+    target_section: str = "",
+    target_question_number: str = "",
+    target_prompt: str = "",
+    target_qtype: str = "",
+    target_options: Optional[list[str]] = None,
+    page_images: list[tuple[int, bytes]],
+    target_page: int,
+    default_subject: str = "电路",
+    model_override: Optional[str] = None,
+    strict_mode: bool = True,
+) -> dict[str, Any]:
+    """Targeted AI recheck for one draft question using nearby page images."""
+    if not page_images:
+        raise ValueError("没有可用于 AI 复查的页面图片。")
+
+    client, settings = _build_client()
+    model = (model_override or settings.get("import_model") or "qwen3-vl-flash").strip()
+    max_side = max(1400, int(settings.get("max_image_size", "1200") or 1200))
+    prefer_jpeg = _prefer_jpeg(settings)
+    _, strict_rules = _strict_prompt_parts(strict_mode)
+    page_list = "、".join(f"第{p}页" for p, _ in sorted(page_images, key=lambda item: item[0]))
+
+    system_prompt = (
+        "你是严谨的试卷视觉校对专家。"
+        "你只负责补全指定的一道题：必要时跨相邻页合并续写，"
+        "绝不重新提取整页，也不要把下一题或上一题的内容混进来。"
+        "严格只输出合法 JSON 对象，公式使用 LaTeX。"
+    )
+    user_prompt = f"""目标试卷：{target_paper_label or '未提供'}
+目标大题：{target_section or '未提供'}
+目标题号：{target_question_number or '未提供'}
+目标题型：{target_qtype or '未提供'}
+目标题起始页：第 {target_page} 页
+可用页面：{page_list}
+
+当前识别到的目标题题干（可能在页面底部被截断）：
+{target_prompt or '（当前题干为空）'}
+当前已识别的选项：
+{target_options or '（无选项）'}
+
+请只补全这一道题：
+1. 从这些相邻页面中学到目标题的完整题干；如果当前题干在页面底部被截断，必须把下一页的续写合并进来，但不要把下一题的内容写进目标题。
+2. 保留原有的题型、公式格式和选项；如果题号/大题信息识别正确，请原样返回。
+   如果当前已提供选项，必须原样保留，不要因为图片里没有显示选项就报告“无选项内容”。
+3. 只输出目标这一道题，不要重新输出其他题目，不要自行求解或编造答案、解析。
+4. 如果无法可靠定位或仍无法补全，`complete` 设为 false，并在 `warnings` 说明原因。
+5. 严格保持原文，不要改写题干、补条件或添加归一化因子。
+
+输出 JSON：
+{{
+  "question": {{
+    "qtype": "single | multi | fill | short | drawing",
+    "paper_label": "{target_paper_label}",
+    "section": "{target_section}",
+    "question_number": "{target_question_number}",
+    "prompt": "补全后的完整题干",
+    "options": ["A. ...", "B. ..."],
+    "source_quote": "原文片段",
+    "warnings": [],
+    "complete": true
+  }}
+}}
+{strict_rules}
+"""
+
+    content: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
+    for pno, png in page_images:
+        role = "目标题起始页" if pno == target_page else ("上一页" if pno < target_page else "后续页")
+        content.append({"type": "text", "text": f"【第 {pno} 页 · {role}】"})
+        content.append(
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": _bytes_to_data_url(
+                        png, max_side=max_side, prefer_jpeg=prefer_jpeg
+                    )
+                },
+            }
+        )
+
+    resp = _create_chat_completion(
+        client,
+        model=model,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": content},
+        ],
+        temperature=0.0,
+        max_tokens=VISION_MAX_TOKENS,
+        fast_mode=_fast_mode_enabled(settings),
+    )
+    raw = resp.choices[0].message.content or "{}"
+    finish_reason = getattr(resp.choices[0], "finish_reason", None)
+    if finish_reason == "length":
+        raise ModelOutputTooLong("AI 复查的输出达到长度上限。")
+
+    parsed = _extract_json_block(raw)
+    question = parsed.get("question") if isinstance(parsed, dict) else None
+    if not isinstance(question, dict) and isinstance(parsed, dict):
+        questions = parsed.get("questions")
+        if isinstance(questions, list) and questions:
+            question = questions[0]
+    if not isinstance(question, dict):
+        raise ValueError("AI 复查没有返回目标题目。")
+    prompt = str(question.get("prompt") or "").strip()
+    if not prompt:
+        raise ValueError("AI 复查返回的题干为空。")
+
+    raw_warnings = question.get("warnings")
+    if isinstance(raw_warnings, str):
+        warnings = [raw_warnings.strip()] if raw_warnings.strip() else []
+    elif isinstance(raw_warnings, list):
+        warnings = [str(w).strip() for w in raw_warnings if str(w).strip()]
+    else:
+        warnings = []
+    complete_raw = question.get("complete")
+    complete = bool(complete_raw) if isinstance(complete_raw, bool) else not warnings
+    raw_options = question.get("options")
+    if isinstance(raw_options, list) and raw_options:
+        options = raw_options
+    else:
+        options = list(target_options or [])
+    result = {
+        "target_id": target_id,
+        "qtype": str(question.get("qtype") or target_qtype or "short").strip().lower(),
+        "paper_label": str(question.get("paper_label") or target_paper_label or "").strip(),
+        "section": str(question.get("section") or target_section or "").strip(),
+        "question_number": str(
+            question.get("question_number") or target_question_number or ""
+        ).strip(),
+        "prompt": prompt,
+        "options": options if isinstance(options, list) else [],
+        "source_quote": str(question.get("source_quote") or "").strip(),
+        "warnings": warnings,
+        "complete": complete,
+    }
+    return result
+
+
 def generate_answer_for_question(
     question: dict[str, Any],
     model_override: Optional[str] = None,

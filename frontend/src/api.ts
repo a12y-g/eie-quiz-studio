@@ -243,15 +243,15 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  startImportJob: (tasks: ImportJobTask[]) =>
-    req<ImportJob>('/api/imports/jobs', {
+  startImportJob: <Q = DraftImportQuestion>(tasks: ImportJobTask[]) =>
+    req<ImportJob<Q>>('/api/imports/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ tasks }),
     }),
 
-  getImportJob: (jobId: string, since = 0) =>
-    req<ImportJob>(`/api/imports/jobs/${jobId}?since=${since}`),
+  getImportJob: <Q = DraftImportQuestion>(jobId: string, since = 0) =>
+    req<ImportJob<Q>>(`/api/imports/jobs/${jobId}?since=${since}`),
 
   pauseImportJob: (jobId: string) =>
     req<ImportJob>(`/api/imports/jobs/${jobId}/pause`, { method: 'POST' }),

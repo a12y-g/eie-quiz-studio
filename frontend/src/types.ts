@@ -111,6 +111,7 @@ export interface AppSettings {
 }
 
 export interface DraftImportQuestion {
+  draft_id?: string
   qtype: QuestionType
   subject: string
   chapter: string
@@ -128,6 +129,7 @@ export interface DraftImportQuestion {
   question_number?: string
   answer_matched?: boolean
   source_file?: string
+  source_token?: string
   source_quote?: string
   warnings?: string[]
 }
@@ -201,18 +203,41 @@ export type ImportJobStatus =
   | 'failed'
 
 export interface ImportJobTask {
-  kind: 'pdf_vision' | 'pdf_text' | 'docx' | 'pdf_vision_exam'
+  kind: 'pdf_vision' | 'pdf_text' | 'docx' | 'pdf_vision_exam' | 'pdf_vision_review'
   file_token: string
   source_name?: string
   start_page?: number
   end_page?: number
   answer_start_page?: number
   answer_end_page?: number
+  target_id?: string
+  target_paper_label?: string
+  target_section?: string
+  target_question_number?: string
+  target_prompt?: string
+  target_qtype?: string
+  target_options?: string[]
+  context_before?: number
+  context_after?: number
   default_subject: string
   strict_mode?: boolean
 }
 
-export interface ImportJob {
+export interface ReviewSuggestion {
+  target_id?: string
+  qtype?: QuestionType
+  paper_label?: string
+  section?: string
+  question_number?: string
+  prompt?: string
+  options?: string[]
+  source_quote?: string
+  warnings?: string[]
+  complete?: boolean
+  review_error?: string
+}
+
+export interface ImportJob<Q = DraftImportQuestion> {
   id: string
   status: ImportJobStatus
   pause_requested: boolean
@@ -222,7 +247,7 @@ export interface ImportJob {
   total: number
   question_count: number
   question_offset: number
-  questions: DraftImportQuestion[]
+  questions: Q[]
   error: string
   created_at: string
   updated_at: string
