@@ -39,6 +39,8 @@ interface Props {
 const KEY_TAG = '重点'
 const REVIEW_TAG = '待核查'
 const QUESTION_TYPES: QuestionType[] = ['single', 'multi', 'fill', 'short', 'drawing']
+const QUESTION_PAGE_SIZE = 50
+const SEARCH_DEBOUNCE_MS = 300
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms))
@@ -259,6 +261,8 @@ const BankReviewSuggestionPanel: React.FC<BankReviewSuggestionPanelProps> = ({
 export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion }) => {
   const [selectedBankId, setSelectedBankId] = useState<string>('all')
   const [search, setSearch] = useState('')
+  const [debouncedSearch, setDebouncedSearch] = useState('')
+  const [visibleCount, setVisibleCount] = useState(QUESTION_PAGE_SIZE)
   const [sortBy, setSortBy] = useState<'default' | 'wrong_desc'>('default')
   const [questions, setQuestions] = useState<Question[]>([])
   const [newBankName, setNewBankName] = useState('')
@@ -301,11 +305,19 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
   const load = useCallback(async () => {
     const list = await api.listQuestions({
       bank_id: selectedBankId === 'all' ? undefined : Number(selectedBankId),
-      search: search.trim() || undefined,
+      search: debouncedSearch.trim() || undefined,
       sort: sortBy === 'wrong_desc' ? 'wrong_desc' : undefined,
     })
     setQuestions(list)
-  }, [selectedBankId, search, sortBy])
+  }, [selectedBankId, debouncedSearch, sortBy])
+
+  useEffect(() => {
+    const timer = window.setTimeout(
+      () => setDebouncedSearch(search),
+      SEARCH_DEBOUNCE_MS,
+    )
+    return () => window.clearTimeout(timer)
+  }, [search])
 
   useEffect(() => {
     load()
@@ -313,7 +325,8 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
 
   useEffect(() => {
     setSelectedQuestionIds(new Set())
-  }, [selectedBankId, search, sortBy, missingAnswerOnly, reviewOnly, suggestionOnly])
+    setVisibleCount(QUESTION_PAGE_SIZE)
+  }, [selectedBankId, debouncedSearch, sortBy, missingAnswerOnly, reviewOnly, suggestionOnly])
 
   const handleCreateBank = async () => {
     const name = newBankName.trim()
@@ -699,6 +712,8 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
   const pendingSuggestionCount = questions.filter(
     (q) => reviewSuggestions[String(q.id)],
   ).length
+  const visibleQuestions = displayedQuestions.slice(0, visibleCount)
+  const hasMoreQuestions = visibleQuestions.length < displayedQuestions.length
 
   const exportUrl =
     selectedBankId === 'all' ? '/api/export' : `/api/export?bank_id=${selectedBankId}`
@@ -1098,7 +1113,7 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
             没有匹配的题目
           </div>
         ) : (
-          displayedQuestions.map((q) => (
+          visibleQuestions.map((q) => (
             <div key={q.id} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm flex items-start justify-between gap-4">
               <div className="min-w-0 flex-1 space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2">
@@ -1244,6 +1259,21 @@ export const BankView: React.FC<Props> = ({ banks, onChanged, onPracticeQuestion
           ))
         )}
       </div>
+
+      {hasMoreQuestions && (
+        <div className="flex flex-col items-center gap-1 py-2">
+          <button
+            type="button"
+            onClick={() => setVisibleCount((count) => count + QUESTION_PAGE_SIZE)}
+            className="px-4 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-sm text-slate-600"
+          >
+            加载更多（已显示 {visibleQuestions.length} / {displayedQuestions.length} 道）
+          </button>
+          <div className="text-[11px] text-slate-400">
+            当前每次显示 {QUESTION_PAGE_SIZE} 道，避免一次渲染全部题目
+          </div>
+        </div>
+      )}
 
       {editingAnswer && (
         <div
