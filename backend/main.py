@@ -4,6 +4,7 @@ import io
 import json
 import math
 import re
+import threading
 import uuid
 import zipfile
 from pathlib import Path
@@ -26,8 +27,10 @@ from ai_service import (
     list_available_models,
     parse_docx_text_to_questions,
     parse_pdf_text_to_questions,
+    parse_pdf_text_parse_unit,
     parse_page_image_to_questions,
     parse_page_with_context_to_questions,
+    prepare_pdf_text_parse_units,
     test_connection,
 )
 from db import (
@@ -668,6 +671,20 @@ class ParsePdfTextReq(BaseModel):
     end_page: Optional[int] = None
     default_subject: str = "电路"
     strict_mode: bool = True
+
+
+class ImportJobTask(BaseModel):
+    kind: str  # pdf_vision | pdf_text | docx
+    file_token: str
+    source_name: str = ""
+    start_page: int = 1
+    end_page: Optional[int] = None
+    default_subject: str = "电路"
+    strict_mode: bool = True
+
+
+class ImportJobReq(BaseModel):
+    tasks: list[ImportJobTask]
 
 
 class CommitImportReq(BaseModel):
@@ -1728,6 +1745,363 @@ def parse_docx(payload: ParseDocxReq):
         "chunk_count": chunk_count,
         "total_chars": len(blocks["text"]),
     }
+
+
+def _normalize_import_drafts(
+    raw_items: list[dict[str, Any]],
+    default_subject: str,
+    strict_mode: bool,
+    source_file: str = "",
+) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        qtype = str(item.get("qtype", "short")).strip().lower()
+        if qtype not in QUESTION_TYPES:
+            qtype = "short"
+        page_number = item.get("page_number")
+        try:
+            page_number = int(page_number) if page_number is not None else None
+        except (TypeError, ValueError):
+            page_number = None
+        source_quote, warnings, tags = _strict_import_meta(item, strict_mode)
+        normalized_item = {
+            "qtype": qtype,
+            "subject": str(item.get("subject") or default_subject).strip(),
+            "chapter": str(item.get("chapter") or "").strip(),
+            "difficulty": int(item.get("difficulty") or 2),
+            "prompt": str(item.get("prompt") or "").strip(),
+            "options": item.get("options") if isinstance(item.get("options"), list) else [],
+            "answer": str(item.get("answer") or "").strip(),
+            "analysis": str(item.get("analysis") or "").strip(),
+            "rubric": str(item.get("rubric") or "").strip(),
+            "image_path": str(item.get("image_path") or "").strip(),
+            "tags": tags,
+            "source_quote": source_quote,
+            "warnings": warnings,
+            "page_number": page_number if page_number and page_number > 0 else None,
+        }
+        if source_file:
+            normalized_item["source_file"] = source_file
+        normalize_judgment_question(normalized_item)
+        normalize_multi_select_question(normalized_item)
+        normalized.append(normalized_item)
+    return normalized
+
+
+def _with_source_file(
+    questions: list[dict[str, Any]], source_file: str
+) -> list[dict[str, Any]]:
+    if not source_file:
+        return questions
+    return [{**question, "source_file": source_file} for question in questions]
+
+
+class ImportJob:
+    def __init__(self, job_id: str, tasks: list[ImportJobTask]):
+        self.id = job_id
+        self.tasks = tasks
+        self.condition = threading.Condition()
+        self.status = "queued"
+        self.pause_requested = False
+        self.cancel_requested = False
+        self.current = ""
+        self.done = 0
+        self.total = 0
+        self.questions: list[dict[str, Any]] = []
+        self.error = ""
+        self.created_at = now_iso()
+        self.updated_at = self.created_at
+
+    def _touch(self) -> None:
+        self.updated_at = now_iso()
+
+    def snapshot(self, question_offset: int = 0) -> dict[str, Any]:
+        with self.condition:
+            question_count = len(self.questions)
+            offset = max(0, min(question_offset, question_count))
+            return {
+                "id": self.id,
+                "status": self.status,
+                "pause_requested": self.pause_requested,
+                "cancel_requested": self.cancel_requested,
+                "current": self.current,
+                "done": self.done,
+                "total": self.total,
+                "question_count": question_count,
+                "question_offset": offset,
+                "questions": self.questions[offset:],
+                "error": self.error,
+                "created_at": self.created_at,
+                "updated_at": self.updated_at,
+            }
+
+    def start(self) -> bool:
+        with self.condition:
+            if self.cancel_requested:
+                self.status = "cancelled"
+                self._touch()
+                self.condition.notify_all()
+                return False
+            if self.pause_requested:
+                self.status = "pausing"
+            else:
+                self.status = "running"
+            self._touch()
+            self.condition.notify_all()
+            return True
+
+    def request_pause(self) -> None:
+        with self.condition:
+            if self.status in ("queued", "running"):
+                self.pause_requested = True
+                self.status = "pausing"
+                self._touch()
+                self.condition.notify_all()
+
+    def request_resume(self) -> None:
+        with self.condition:
+            if self.status in ("paused", "pausing"):
+                self.pause_requested = False
+                self.status = "running"
+                self._touch()
+                self.condition.notify_all()
+            elif self.status == "running" and self.pause_requested:
+                self.pause_requested = False
+                self._touch()
+                self.condition.notify_all()
+
+    def request_cancel(self) -> None:
+        with self.condition:
+            if self.status in ("done", "failed", "cancelled"):
+                return
+            self.cancel_requested = True
+            self.pause_requested = False
+            if self.status in ("queued", "running", "pausing", "paused"):
+                self.status = "cancelling"
+            self._touch()
+            self.condition.notify_all()
+
+    def checkpoint(self, label: str) -> bool:
+        with self.condition:
+            self.current = label
+            self._touch()
+            self.condition.notify_all()
+            while self.pause_requested and not self.cancel_requested:
+                self.status = "paused"
+                self._touch()
+                self.condition.notify_all()
+                self.condition.wait(timeout=1.0)
+            if self.cancel_requested:
+                self.status = "cancelled"
+                self._touch()
+                self.condition.notify_all()
+                return False
+            if self.status in ("paused", "pausing"):
+                self.status = "running"
+            self._touch()
+            self.condition.notify_all()
+            return True
+
+    def add_total(self, amount: int) -> None:
+        with self.condition:
+            self.total += max(0, amount)
+            self._touch()
+            self.condition.notify_all()
+
+    def add_questions(self, questions: list[dict[str, Any]]) -> None:
+        if not questions:
+            return
+        with self.condition:
+            self.questions.extend(questions)
+            self._touch()
+            self.condition.notify_all()
+
+    def mark_unit_done(self) -> None:
+        with self.condition:
+            self.done += 1
+            self._touch()
+            self.condition.notify_all()
+
+    def finish(self, status: str = "done", error: str = "") -> None:
+        with self.condition:
+            if self.cancel_requested and status in ("done", "failed"):
+                self.status = "cancelled"
+            else:
+                self.status = status
+            if error:
+                self.error = error
+            self._touch()
+            self.condition.notify_all()
+
+
+_IMPORT_JOBS: dict[str, ImportJob] = {}
+_IMPORT_JOBS_LOCK = threading.Lock()
+
+
+def _run_import_job(job: ImportJob) -> None:
+    try:
+        if not job.start():
+            return
+        if not job.checkpoint("准备解析..."):
+            return
+        for task in job.tasks:
+            source_name = task.source_name or task.file_token
+            if task.kind == "pdf_vision":
+                pdf_path = _safe_upload_path(task.file_token)
+                page_count = get_pdf_page_count(pdf_path)
+                start = max(1, min(task.start_page, page_count))
+                end = min(page_count, task.end_page or page_count)
+                if end < start:
+                    end = start
+                job.add_total(end - start + 1)
+                for page_number in range(start, end + 1):
+                    if not job.checkpoint(
+                        f"{source_name} 第 {page_number}/{end} 页"
+                    ):
+                        return
+                    context_pages: list[int] = []
+                    if page_number > start:
+                        context_pages.append(page_number - 1)
+                    for delta in (1, 2):
+                        if page_number + delta <= end:
+                            context_pages.append(page_number + delta)
+                    result = parse_pdf_page(
+                        ParsePageReq(
+                            file_token=task.file_token,
+                            page_number=page_number,
+                            default_subject=task.default_subject,
+                            strict_mode=task.strict_mode,
+                            context_pages=context_pages,
+                        )
+                    )
+                    job.add_questions(
+                        _with_source_file(result.get("questions", []), source_name)
+                    )
+                    job.mark_unit_done()
+            elif task.kind == "pdf_text":
+                pdf_path = _safe_upload_path(task.file_token)
+                page_texts = extract_pdf_pages_text(
+                    pdf_path,
+                    task.start_page,
+                    task.end_page or task.start_page,
+                )
+                if not page_texts:
+                    raise ValueError("所选页码范围无效。")
+                if not any((t or "").strip() for _, t in page_texts):
+                    raise ValueError(
+                        "所选页没有可提取的文本层（可能是扫描版 PDF），请改用视觉解析。"
+                    )
+                text = "\n".join(
+                    f"[第{page_no}页]\n{t}"
+                    for page_no, t in page_texts
+                    if (t or "").strip()
+                )
+                units = prepare_pdf_text_parse_units(text)
+                if not units:
+                    raise ValueError("没有可解析的文本内容。")
+                job.add_total(len(units))
+                for index, unit in enumerate(units, start=1):
+                    unit_label = str(unit.get("label") or "")
+                    label = (
+                        f"{source_name} 第 {index}/{len(units)} 单元"
+                        + (f"：{unit_label}" if unit_label else "")
+                    )
+                    if not job.checkpoint(label):
+                        return
+                    raw_items = parse_pdf_text_parse_unit(
+                        unit,
+                        task.default_subject,
+                        strict_mode=task.strict_mode,
+                    )
+                    job.add_questions(
+                        _normalize_import_drafts(
+                            raw_items,
+                            task.default_subject,
+                            task.strict_mode,
+                            source_file=source_name,
+                        )
+                    )
+                    job.mark_unit_done()
+            elif task.kind == "docx":
+                job.add_total(1)
+                if not job.checkpoint(f"{source_name} Word 文档"):
+                    return
+                result = parse_docx(
+                    ParseDocxReq(
+                        file_token=task.file_token,
+                        default_subject=task.default_subject,
+                        strict_mode=task.strict_mode,
+                    )
+                )
+                job.add_questions(
+                    _with_source_file(result.get("questions", []), source_name)
+                )
+                job.mark_unit_done()
+            else:
+                raise ValueError(f"不支持的导入任务类型：{task.kind}")
+
+        if not job.checkpoint("即将完成"):
+            return
+        job.finish("done")
+    except HTTPException as e:
+        job.finish("failed", str(e.detail))
+    except Exception as e:
+        job.finish("failed", str(e))
+
+
+def _get_import_job(job_id: str) -> ImportJob:
+    with _IMPORT_JOBS_LOCK:
+        job = _IMPORT_JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="导入任务不存在。")
+    return job
+
+
+@app.post("/api/imports/jobs")
+def start_import_job(payload: ImportJobReq):
+    if not payload.tasks:
+        raise HTTPException(status_code=400, detail="没有可执行的导入任务。")
+    allowed = {"pdf_vision", "pdf_text", "docx"}
+    for task in payload.tasks:
+        if task.kind not in allowed:
+            raise HTTPException(
+                status_code=400, detail=f"不支持的导入任务类型：{task.kind}"
+            )
+        _safe_upload_path(task.file_token)
+    job_id = uuid.uuid4().hex
+    job = ImportJob(job_id, list(payload.tasks))
+    with _IMPORT_JOBS_LOCK:
+        _IMPORT_JOBS[job_id] = job
+    threading.Thread(target=_run_import_job, args=(job,), daemon=True).start()
+    return job.snapshot()
+
+
+@app.get("/api/imports/jobs/{job_id}")
+def get_import_job(job_id: str, since: int = Query(0, ge=0)):
+    return _get_import_job(job_id).snapshot(question_offset=since)
+
+
+@app.post("/api/imports/jobs/{job_id}/pause")
+def pause_import_job(job_id: str):
+    job = _get_import_job(job_id)
+    job.request_pause()
+    return job.snapshot()
+
+
+@app.post("/api/imports/jobs/{job_id}/resume")
+def resume_import_job(job_id: str):
+    job = _get_import_job(job_id)
+    job.request_resume()
+    return job.snapshot()
+
+
+@app.post("/api/imports/jobs/{job_id}/cancel")
+def cancel_import_job(job_id: str):
+    job = _get_import_job(job_id)
+    job.request_cancel()
+    return job.snapshot()
 
 
 @app.post("/api/imports/commit")

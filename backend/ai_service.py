@@ -994,6 +994,81 @@ def parse_pdf_text_to_questions(
     }
 
 
+TEXT_ANSWER_MATCH_HINT = (
+    "\n如果答案或解析出现在题目之后的同一段文字、后续页或答案区，"
+    "请按题号/题型匹配到对应题目，不要把它们单独提取成新题；"
+    "找不到对应答案时请留空，不要自行解题。"
+)
+
+
+def prepare_pdf_text_parse_units(text: str) -> list[dict[str, Any]]:
+    """Split a text-layer selection into units that can be paused between."""
+    sets = _extract_exam_sets(text)
+    matched = [s for s in sets if s["answer_text"].strip()]
+    if matched:
+        units: list[dict[str, Any]] = []
+        for s in sets:
+            if s["answer_text"].strip():
+                units.append(
+                    {
+                        "kind": "exam_pair",
+                        "label": s["label"],
+                        "question_text": s["question_text"],
+                        "answer_text": s["answer_text"],
+                    }
+                )
+            else:
+                units.append(
+                    {
+                        "kind": "text_set",
+                        "label": s["label"],
+                        "text": s["question_text"],
+                    }
+                )
+        return units
+    return [
+        {"kind": "text_chunk", "text": part}
+        for part in chunk_text(text, max_chars=12000)
+    ]
+
+
+def parse_pdf_text_parse_unit(
+    unit: dict[str, Any],
+    default_subject: str,
+    model_override: Optional[str] = None,
+    strict_mode: bool = True,
+) -> list[dict[str, Any]]:
+    kind = str(unit.get("kind") or "")
+    if kind == "exam_pair":
+        return _parse_exam_pair(
+            str(unit.get("question_text") or ""),
+            str(unit.get("answer_text") or ""),
+            default_subject,
+            label=str(unit.get("label") or "参考答案"),
+            model_override=model_override,
+            strict_mode=strict_mode,
+        )
+    if kind == "text_set":
+        items, _ = _parse_text_chunks(
+            str(unit.get("text") or ""),
+            default_subject,
+            model_override=model_override,
+            source_label="PDF 题库文本（纯文本，无答案区）",
+            strict_mode=strict_mode,
+        )
+        return items
+    items, _ = _parse_text_chunks(
+        str(unit.get("text") or ""),
+        default_subject,
+        model_override=model_override,
+        source_label="PDF 题库文本（已提取文本层）",
+        include_page_number=True,
+        strict_mode=strict_mode,
+        extra_requirements=TEXT_ANSWER_MATCH_HINT,
+    )
+    return items
+
+
 def generate_answer_for_question(
     question: dict[str, Any],
     model_override: Optional[str] = None,

@@ -166,6 +166,42 @@ export interface PdfTextParseResult {
   total_chars: number
 }
 
+export type ImportJobStatus =
+  | 'queued'
+  | 'running'
+  | 'pausing'
+  | 'paused'
+  | 'cancelling'
+  | 'cancelled'
+  | 'done'
+  | 'failed'
+
+export interface ImportJobTask {
+  kind: 'pdf_vision' | 'pdf_text' | 'docx'
+  file_token: string
+  source_name?: string
+  start_page?: number
+  end_page?: number
+  default_subject: string
+  strict_mode?: boolean
+}
+
+export interface ImportJob {
+  id: string
+  status: ImportJobStatus
+  pause_requested: boolean
+  cancel_requested: boolean
+  current: string
+  done: number
+  total: number
+  question_count: number
+  question_offset: number
+  questions: DraftImportQuestion[]
+  error: string
+  created_at: string
+  updated_at: string
+}
+
 export interface ImportRestoreResult {
   ok: boolean
   inserted_banks: number

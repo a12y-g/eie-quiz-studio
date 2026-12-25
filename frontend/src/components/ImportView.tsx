@@ -6,11 +6,14 @@ import {
   FileText,
   FolderSearch,
   Loader2,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
   Sparkles,
   Trash2,
   UploadCloud,
+  XCircle,
 } from 'lucide-react'
 import { api } from '../api'
 import {
@@ -21,8 +24,9 @@ import {
   type DraftImportQuestion,
   type FolderScanEntry,
   type FolderScanResult,
+  type ImportJob,
+  type ImportJobTask,
   type ImportInspect,
-  type PdfTextParseResult,
   type QuestionType,
   type ScanCategory,
 } from '../types'
@@ -42,19 +46,32 @@ interface ScanConfig {
 }
 
 const QUESTION_TYPES: QuestionType[] = ['single', 'multi', 'fill', 'short', 'drawing']
-const VISION_CONTEXT_PAGES = 2
 
-function nextVisionContextPages(page: number, endPage: number): number[] {
-  return Array.from({ length: VISION_CONTEXT_PAGES }, (_, i) => page + i + 1).filter(
-    (n) => n <= endPage,
-  )
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms))
 }
 
-function visionContextPages(page: number, startPage: number, endPage: number): number[] {
-  const pages: number[] = []
-  if (page > startPage) pages.push(page - 1)
-  pages.push(...nextVisionContextPages(page, endPage))
-  return pages
+function importJobStatusLabel(status: ImportJob['status']): string {
+  switch (status) {
+    case 'queued':
+      return '等待开始'
+    case 'running':
+      return '正在解析'
+    case 'pausing':
+      return '正在暂停'
+    case 'paused':
+      return '已暂停'
+    case 'cancelling':
+      return '正在取消'
+    case 'cancelled':
+      return '已取消'
+    case 'done':
+      return '解析完成'
+    case 'failed':
+      return '解析失败'
+    default:
+      return status
+  }
 }
 
 function choiceLetters(value: string): string {
@@ -112,13 +129,6 @@ function defaultScanConfig(entry: FolderScanEntry, fallbackSubject: string): Sca
   }
 }
 
-function textParseNote(res: PdfTextParseResult): string {
-  if (res.mode === 'exam_pairs') {
-    return `按试卷标题配对 ${res.set_count} 套，匹配答案 ${res.matched_sets} 套`
-  }
-  return res.chunk_count > 1 ? `按文本分块解析 ${res.chunk_count} 段` : '按文本解析'
-}
-
 function jsonQuestionToDraft(
   q: any,
   fallbackSubject: string,
@@ -169,6 +179,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
 
   const [busy, setBusy] = useState(false)
   const [progressText, setProgressText] = useState('')
+  const [activeJob, setActiveJob] = useState<ImportJob | null>(null)
   const [drafts, setDrafts] = useState<DraftImportQuestion[]>([])
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
   const [skipDuplicates, setSkipDuplicates] = useState(true)
@@ -195,6 +206,59 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
       }
       return next
     })
+  }
+
+  const runImportJob = async (
+    tasks: ImportJobTask[],
+  ): Promise<{ status: 'done' | 'cancelled'; total: number }> => {
+    const started = await api.startImportJob(tasks)
+    setActiveJob(started)
+    let appended = 0
+    while (true) {
+      await sleep(800)
+      const state = await api.getImportJob(started.id, appended)
+      setActiveJob(state)
+      if (state.questions.length > 0) {
+        appendDrafts(state.questions)
+      }
+      appended = state.question_count
+      if (state.status === 'done') {
+        return { status: 'done', total: appended }
+      }
+      if (state.status === 'failed') {
+        throw new Error(state.error || '解析任务失败')
+      }
+      if (state.status === 'cancelled') {
+        return { status: 'cancelled', total: appended }
+      }
+    }
+  }
+
+  const handleJobPause = async () => {
+    if (!activeJob) return
+    try {
+      setActiveJob(await api.pauseImportJob(activeJob.id))
+    } catch (e: any) {
+      setMsg({ type: 'err', text: e.message || '暂停失败' })
+    }
+  }
+
+  const handleJobResume = async () => {
+    if (!activeJob) return
+    try {
+      setActiveJob(await api.resumeImportJob(activeJob.id))
+    } catch (e: any) {
+      setMsg({ type: 'err', text: e.message || '继续失败' })
+    }
+  }
+
+  const handleJobCancel = async () => {
+    if (!activeJob) return
+    try {
+      setActiveJob(await api.cancelImportJob(activeJob.id))
+    } catch (e: any) {
+      setMsg({ type: 'err', text: e.message || '取消失败' })
+    }
   }
 
   const runFolderScan = async (pathOverride?: string, isAuto = false) => {
@@ -357,6 +421,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
     if (!inspectInfo) return
     if (inspectInfo.mode !== 'pdf_vision' && inspectInfo.mode !== 'docx_text') return
     if (busy) return
+    let task: ImportJobTask
     if (inspectInfo.mode === 'pdf_vision') {
       const s = Math.max(1, Math.min(startPage, inspectInfo.page_count))
       const e = Math.max(s, Math.min(endPage, inspectInfo.page_count))
@@ -368,87 +433,41 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
       ) {
         return
       }
+      task = {
+        kind:
+          pdfParseMode === 'text' && inspectInfo.text_fast_available
+            ? 'pdf_text'
+            : 'pdf_vision',
+        file_token: inspectInfo.file_token,
+        source_name: inspectInfo.original_name,
+        start_page: s,
+        end_page: e,
+        default_subject: defaultSubject,
+        strict_mode: strictMode,
+      }
+    } else {
+      task = {
+        kind: 'docx',
+        file_token: inspectInfo.file_token,
+        source_name: inspectInfo.original_name,
+        default_subject: defaultSubject,
+        strict_mode: strictMode,
+      }
     }
     setBusy(true)
     setMsg(null)
-    const collected: DraftImportQuestion[] = []
+    setProgressText('')
     try {
-      if (
-        inspectInfo.mode === 'pdf_vision' &&
-        pdfParseMode === 'text' &&
-        inspectInfo.text_fast_available
-      ) {
-        const s = Math.max(1, Math.min(startPage, inspectInfo.page_count))
-        const e = Math.max(s, Math.min(endPage, inspectInfo.page_count))
-        setProgressText(
-          `正在快速文本解析第 ${s} - ${e} 页（不渲染图片、不识别配图，速度更快、消耗更低）...`,
-        )
-        const res = await api.parsePdfText({
-          file_token: inspectInfo.file_token,
-          start_page: s,
-          end_page: e,
-          default_subject: defaultSubject,
-          strict_mode: strictMode,
-        })
-        const withSource = res.questions.map((q) => ({
-          ...q,
-          source_file: inspectInfo.original_name,
-        }))
-        appendDrafts(withSource)
+      const result = await runImportJob([task])
+      if (result.status === 'cancelled') {
         setMsg({
-          type: 'ok',
-          text:
-            `快速文本解析完成！${textParseNote(res)}，提取 ${res.questions.length} 道题目` +
-            '并追加到待入库列表，请核对后入库。',
-        })
-      } else if (inspectInfo.mode === 'pdf_vision') {
-        const s = Math.max(1, Math.min(startPage, inspectInfo.page_count))
-        const e = Math.max(s, Math.min(endPage, inspectInfo.page_count))
-        for (let p = s; p <= e; p++) {
-          const contextPages = visionContextPages(p, s, e)
-          setProgressText(
-            `正在用视觉模型识别第 ${p} / ${e} 页并裁剪电路图` +
-              (contextPages.length
-                ? `（附带第 ${contextPages.join('、')} 页上下文，用于合并跨页题）...`
-                : '...'),
-          )
-          const res = await api.parsePdfPage({
-            file_token: inspectInfo.file_token,
-            page_number: p,
-            default_subject: defaultSubject,
-            strict_mode: strictMode,
-            context_pages: contextPages,
-          })
-          const withSource = res.questions.map((q) => ({
-            ...q,
-            source_file: inspectInfo.original_name,
-          }))
-          collected.push(...withSource)
-          appendDrafts(withSource)
-        }
-        setMsg({
-          type: 'ok',
-          text: `解析完成！共提取 ${collected.length} 道题目并追加到待入库列表（重复题干已自动合并），请核对后入库。`,
+          type: 'err',
+          text: `解析已取消，已保留 ${result.total} 道题目草稿。`,
         })
       } else {
-        setProgressText('正在解析 Word 文档文本与内嵌图片...')
-        const res = await api.parseDocx({
-          file_token: inspectInfo.file_token,
-          default_subject: defaultSubject,
-          strict_mode: strictMode,
-        })
-        const withSource = res.questions.map((q) => ({
-          ...q,
-          source_file: inspectInfo.original_name,
-        }))
-        appendDrafts(withSource)
-        const chunkNote =
-          res.chunk_count && res.chunk_count > 1
-            ? `（长文档分 ${res.chunk_count} 段解析）`
-            : ''
         setMsg({
           type: 'ok',
-          text: `解析完成！共提取 ${res.questions.length} 道题目并追加到待入库列表${chunkNote}，请核对后入库。`,
+          text: `解析完成！共提取 ${result.total} 道题目并追加到待入库列表（重复题干已自动合并），请核对后入库。`,
         })
       }
     } catch (e: any) {
@@ -458,6 +477,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
     } finally {
       setBusy(false)
       setProgressText('')
+      setActiveJob(null)
     }
   }
 
@@ -482,8 +502,10 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
 
     setBusy(true)
     setMsg(null)
-    let total = 0
-    const parseNotes: string[] = []
+    setProgressText('')
+    setActiveJob(null)
+    const tasks: ImportJobTask[] = []
+    let directTotal = 0
     try {
       for (let fi = 0; fi < selected.length; fi++) {
         const entry = selected[fi]
@@ -495,79 +517,63 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
           const maxPage = Math.max(1, info.page_count)
           const s = Math.max(1, Math.min(cfg.startPage, maxPage))
           const e = Math.max(s, Math.min(cfg.endPage, maxPage))
-          if (cfg.parseMode === 'text' && info.text_fast_available) {
-            setProgressText(
-              `正在快速文本解析「${entry.name}」（第 ${s}-${e} 页，不识别配图）...`,
-            )
-            const res = await api.parsePdfText({
-              file_token: info.file_token,
-              start_page: s,
-              end_page: e,
-              default_subject: cfg.subject,
-              strict_mode: strictMode,
-            })
-            const withSource = res.questions.map((q) => ({
-              ...q,
-              source_file: entry.name,
-            }))
-            total += withSource.length
-            appendDrafts(withSource)
-            parseNotes.push(`「${entry.name}」${textParseNote(res)}`)
-          } else {
-            for (let p = s; p <= e; p++) {
-              const contextPages = visionContextPages(p, s, e)
-              setProgressText(
-                `正在识别「${entry.name}」第 ${p} / ${e} 页` +
-                  (contextPages.length
-                    ? `（附带第 ${contextPages.join('、')} 页跨页上下文）`
-                    : '') +
-                  `（文件 ${fi + 1}/${selected.length}）`,
-              )
-              const res = await api.parsePdfPage({
-                file_token: info.file_token,
-                page_number: p,
-                default_subject: cfg.subject,
-                strict_mode: strictMode,
-                context_pages: contextPages,
-              })
-              const withSource = res.questions.map((q) => ({
-                ...q,
-                source_file: entry.name,
-              }))
-              total += withSource.length
-              appendDrafts(withSource)
-            }
-          }
-        } else if (info.mode === 'docx_text') {
-          setProgressText(`正在解析 Word「${entry.name}」（${fi + 1}/${selected.length}）...`)
-          const res = await api.parseDocx({
+          tasks.push({
+            kind:
+              cfg.parseMode === 'text' && info.text_fast_available
+                ? 'pdf_text'
+                : 'pdf_vision',
             file_token: info.file_token,
+            source_name: entry.name,
+            start_page: s,
+            end_page: e,
             default_subject: cfg.subject,
             strict_mode: strictMode,
           })
-          const withSource = res.questions.map((q) => ({
-            ...q,
-            source_file: entry.name,
-          }))
-          total += withSource.length
-          appendDrafts(withSource)
+        } else if (info.mode === 'docx_text') {
+          tasks.push({
+            kind: 'docx',
+            file_token: info.file_token,
+            source_name: entry.name,
+            default_subject: cfg.subject,
+            strict_mode: strictMode,
+          })
         } else if (info.mode === 'json_direct') {
           const withSource = (info.questions || []).map((q) =>
             jsonQuestionToDraft(q, cfg.subject, entry.name),
           )
-          total += withSource.length
+          directTotal += withSource.length
           appendDrafts(withSource)
         } else {
           throw new Error(`「${entry.name}」的格式暂不支持文件夹解析`)
         }
       }
-      setMsg({
-        type: 'ok',
-        text:
-          `已解析 ${selected.length} 个文件，提取 ${total} 道题目并追加到待入库列表` +
-          (parseNotes.length ? `（${parseNotes.join('；')}）` : '') +
-          '（重复题干已自动合并），请核对后入库。',
-      })
+      setProgressText('')
+      if (tasks.length === 0) {
+        setMsg({
+          type: 'ok',
+          text:
+            `已解析 ${selected.length} 个文件，提取 ${directTotal} 道题目并追加到待入库列表` +
+            '（重复题干已自动合并），请核对后入库。',
+        })
+      } else {
+        const result = await runImportJob(tasks)
+        const total = directTotal + result.total
+        if (result.status === 'cancelled') {
+          setMsg({
+            type: 'err',
+            text:
+              `解析已取消，已解析的文件共保留 ${total} 道题目草稿` +
+              '（重复题干已自动合并），请核对后入库。',
+          })
+        } else {
+          setMsg({
+            type: 'ok',
+            text:
+              `已解析 ${selected.length} 个文件，提取 ${total} 道题目并追加到待入库列表` +
+              '（重复题干已自动合并），请核对后入库。',
+          })
+        }
+      }
     } catch (e: any) {
       const m = String(e.message || e)
       setMsg({ type: 'err', text: m })
@@ -575,6 +581,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
     } finally {
       setBusy(false)
       setProgressText('')
+      setActiveJob(null)
     }
   }
 
@@ -697,6 +704,76 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
           先让工具在本地自动认出哪些是题库（不消耗 Token），再只把选中的题库交给 AI 切题；笔记、答案书默认不发送。
         </p>
       </div>
+
+      {activeJob && (
+        <div className="sticky top-2 z-20 rounded-2xl border border-blue-200 bg-blue-50/95 px-4 py-3 shadow-sm backdrop-blur">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+              {activeJob.status === 'paused' ? (
+                <Pause className="w-4 h-4 text-amber-600" />
+              ) : (
+                <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
+              )}
+              批量解析任务 · {importJobStatusLabel(activeJob.status)}
+            </div>
+            <span className="text-xs text-slate-600">
+              {activeJob.current || '正在准备解析内容...'}
+            </span>
+            <span className="text-xs text-slate-500">
+              {activeJob.total > 0
+                ? `${activeJob.done} / ${activeJob.total} 单元`
+                : '正在估算工作量'}
+              {` · 已提取 ${activeJob.question_count} 道题`}
+            </span>
+            <div className="ml-auto flex flex-wrap items-center gap-2">
+              {activeJob.status === 'paused' ? (
+                <button
+                  type="button"
+                  onClick={handleJobResume}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium flex items-center gap-1.5"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  继续
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleJobPause}
+                  disabled={
+                    activeJob.status !== 'running' ||
+                    activeJob.pause_requested ||
+                    activeJob.cancel_requested
+                  }
+                  className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-medium disabled:opacity-50 flex items-center gap-1.5"
+                >
+                  <Pause className="w-3.5 h-3.5" />
+                  {activeJob.status === 'pausing' ? '暂停中' : '暂停'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleJobCancel}
+                disabled={
+                  activeJob.cancel_requested ||
+                  ['cancelling', 'cancelled', 'done', 'failed'].includes(activeJob.status)
+                }
+                className="px-3 py-1.5 rounded-lg bg-white hover:bg-red-50 text-red-600 border border-red-200 text-xs font-medium disabled:opacity-50 flex items-center gap-1.5"
+              >
+                <XCircle className="w-3.5 h-3.5" />
+                {activeJob.status === 'cancelling' ? '取消中' : '取消'}
+              </button>
+            </div>
+          </div>
+          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-blue-100">
+            <div
+              className="h-full rounded-full bg-blue-600 transition-all"
+              style={{
+                width: `${activeJob.total > 0 ? Math.min(100, (activeJob.done / activeJob.total) * 100) : 0}%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
 
       {/* Smart folder scan (local, zero token) */}
       <div className="rounded-2xl border border-blue-200 bg-gradient-to-br from-blue-50/70 via-white to-white p-6 shadow-sm space-y-4">

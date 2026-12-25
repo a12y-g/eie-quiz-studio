@@ -5,6 +5,8 @@ import type {
   DefaultFolderInfo,
   DraftImportQuestion,
   FolderScanResult,
+  ImportJob,
+  ImportJobTask,
   ImportInspect,
   ImportRestoreResult,
   PdfTextParseResult,
@@ -232,6 +234,25 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
+
+  startImportJob: (tasks: ImportJobTask[]) =>
+    req<ImportJob>('/api/imports/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tasks }),
+    }),
+
+  getImportJob: (jobId: string, since = 0) =>
+    req<ImportJob>(`/api/imports/jobs/${jobId}?since=${since}`),
+
+  pauseImportJob: (jobId: string) =>
+    req<ImportJob>(`/api/imports/jobs/${jobId}/pause`, { method: 'POST' }),
+
+  resumeImportJob: (jobId: string) =>
+    req<ImportJob>(`/api/imports/jobs/${jobId}/resume`, { method: 'POST' }),
+
+  cancelImportJob: (jobId: string) =>
+    req<ImportJob>(`/api/imports/jobs/${jobId}/cancel`, { method: 'POST' }),
 
   commitImport: (payload: {
     bank_id: number
