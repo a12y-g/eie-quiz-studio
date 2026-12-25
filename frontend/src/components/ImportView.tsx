@@ -47,6 +47,45 @@ interface ScanConfig {
   parseModeTouched?: boolean
 }
 
+type DraftFilter = 'all' | 'issues' | 'review' | 'truncated' | 'unmatched' | 'warned'
+
+const DRAFT_TRUNCATED_WARNING_RE =
+  /截断|不完整|缺少后续|未显示完整|页面底部|漏掉/
+
+interface DraftIssueInfo {
+  review: boolean
+  unmatched: boolean
+  truncated: boolean
+  warned: boolean
+  issue: boolean
+}
+
+function getDraftIssueInfo(draft: DraftImportQuestion): DraftIssueInfo {
+  const warnings = Array.isArray(draft.warnings) ? draft.warnings : []
+  const review = !!draft.tags?.includes('待核查')
+  const unmatched = draft.answer_matched === false
+  const warned = warnings.length > 0
+  const truncated = warnings.some((warning) =>
+    DRAFT_TRUNCATED_WARNING_RE.test(String(warning || '')),
+  )
+  return {
+    review,
+    unmatched,
+    truncated,
+    warned,
+    issue: review || unmatched || warned,
+  }
+}
+
+function draftMatchesFilter(info: DraftIssueInfo, filter: DraftFilter): boolean {
+  if (filter === 'all') return true
+  if (filter === 'issues') return info.issue
+  if (filter === 'review') return info.review
+  if (filter === 'truncated') return info.truncated
+  if (filter === 'unmatched') return info.unmatched
+  return info.warned
+}
+
 const QUESTION_TYPES: QuestionType[] = ['single', 'multi', 'fill', 'short', 'drawing']
 
 function sleep(ms: number): Promise<void> {
@@ -187,6 +226,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
   const [progressText, setProgressText] = useState('')
   const [activeJob, setActiveJob] = useState<ImportJob | null>(null)
   const [drafts, setDrafts] = useState<DraftImportQuestion[]>([])
+  const [draftFilter, setDraftFilter] = useState<DraftFilter>('all')
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
   const [skipDuplicates, setSkipDuplicates] = useState(true)
   const [updateExistingAnswers, setUpdateExistingAnswers] = useState(false)
@@ -730,6 +770,18 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
   const handleCommit = async () => {
     if (drafts.length === 0) return
     if (busy) return
+    const importIssueEntries = drafts.map(getDraftIssueInfo)
+    const importIssueCount = importIssueEntries.filter((info) => info.issue).length
+    const importReviewCount = importIssueEntries.filter((info) => info.review).length
+    if (
+      importIssueCount > 0 &&
+      !window.confirm(
+        `还有 ${importIssueCount} 道题目带有待核查、警告或答案未匹配（其中待核查 ${importReviewCount} 道）。\n\n` +
+          '建议先用「只看有问题」筛选并逐题核对。\n\n仍然确认全部入库吗？',
+      )
+    ) {
+      return
+    }
     setBusy(true)
     setMsg(null)
     try {
@@ -769,6 +821,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
       text += '！现在就可以去「刷题」页面练习。'
       setMsg({ type: 'ok', text })
       setDrafts([])
+      setDraftFilter('all')
       setInspectInfo(null)
       if (createdNewBank) setTargetBankId(String(bankIdNum))
       onImported()
@@ -827,6 +880,9 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
         ) {
           next.qtype = 'multi'
         }
+        if (patch.answer !== undefined && typeof next.answer_matched === 'boolean') {
+          next.answer_matched = Boolean(String(next.answer || '').trim())
+        }
         return next
       }),
     )
@@ -836,7 +892,55 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
     setDrafts((prev) => prev.filter((_, i) => i !== idx))
   }
 
+  const markDraftReviewed = (idx: number) => {
+    setDrafts((prev) =>
+      prev.map((d, i) =>
+        i === idx
+          ? {
+              ...d,
+              tags: (d.tags || []).filter((tag) => tag !== '待核查'),
+              warnings: [],
+            }
+          : d,
+      ),
+    )
+  }
+
   const draftSubjects = Array.from(new Set(drafts.map((d) => d.subject).filter(Boolean)))
+  const draftIssueEntries = drafts.map((draft, index) => ({
+    draft,
+    index,
+    info: getDraftIssueInfo(draft),
+  }))
+  const draftIssueCounts = draftIssueEntries.reduce(
+    (acc, entry) => {
+      if (entry.info.issue) acc.issue += 1
+      if (entry.info.review) acc.review += 1
+      if (entry.info.unmatched) acc.unmatched += 1
+      if (entry.info.truncated) acc.truncated += 1
+      if (entry.info.warned) acc.warned += 1
+      return acc
+    },
+    { issue: 0, review: 0, unmatched: 0, truncated: 0, warned: 0 },
+  )
+  const otherWarningCount = draftIssueEntries.filter(
+    (entry) => entry.info.warned && !entry.info.truncated && !entry.info.unmatched,
+  ).length
+  const visibleDraftEntries = draftIssueEntries.filter((entry) =>
+    draftMatchesFilter(entry.info, draftFilter),
+  )
+  const draftFilterOptions: Array<{
+    key: DraftFilter
+    label: string
+    count: number
+  }> = [
+    { key: 'all', label: '全部', count: drafts.length },
+    { key: 'issues', label: '只看有问题', count: draftIssueCounts.issue },
+    { key: 'review', label: '待核查', count: draftIssueCounts.review },
+    { key: 'truncated', label: '内容不完整', count: draftIssueCounts.truncated },
+    { key: 'unmatched', label: '答案未匹配', count: draftIssueCounts.unmatched },
+    { key: 'warned', label: '有警告', count: draftIssueCounts.warned },
+  ]
 
   return (
     <div className="max-w-5xl mx-auto space-y-6">
@@ -1636,6 +1740,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                 onClick={() => {
                   if (window.confirm(`确定清空这 ${drafts.length} 道待入库题目吗？`)) {
                     setDrafts([])
+                    setDraftFilter('all')
                   }
                 }}
                 disabled={busy}
@@ -1653,6 +1758,63 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                 确认全部入库
               </button>
             </div>
+          </div>
+
+          <div
+            className={`rounded-2xl border px-4 py-3 shadow-sm backdrop-blur ${
+              draftIssueCounts.issue > 0
+                ? 'border-amber-300 bg-amber-50/95'
+                : 'border-emerald-200 bg-emerald-50/90'
+            } ${activeJob ? '' : 'sticky top-2 z-10'}`}
+          >
+            <div className="flex flex-wrap items-center gap-2.5">
+              {draftIssueCounts.issue > 0 ? (
+                <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              )}
+              <span className="text-sm font-semibold text-slate-900">草稿审查</span>
+              <span className="text-[11px] px-2 py-0.5 rounded-full border border-amber-200 bg-amber-100 text-amber-800 font-medium">
+                待核查 {draftIssueCounts.review} 道
+              </span>
+              <span className="text-[11px] px-2 py-0.5 rounded-full border border-rose-200 bg-rose-50 text-rose-700 font-medium">
+                有问题 {draftIssueCounts.issue} 道
+              </span>
+              {draftIssueCounts.issue === 0 && (
+                <span className="text-xs text-emerald-700">
+                  当前草稿没有待核查或警告题
+                </span>
+              )}
+            </div>
+            <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-600">
+              <span>内容不完整/截断 {draftIssueCounts.truncated} 道</span>
+              <span>答案未匹配 {draftIssueCounts.unmatched} 道</span>
+              <span>其他提示 {otherWarningCount} 道</span>
+              <span className="text-slate-400">
+                当前显示 {visibleDraftEntries.length} / {drafts.length} 道
+              </span>
+            </div>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {draftFilterOptions.map((option) => (
+                <button
+                  key={option.key}
+                  type="button"
+                  onClick={() => setDraftFilter(option.key)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] border transition ${
+                    draftFilter === option.key
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white/80 text-slate-600 border-slate-200 hover:bg-white'
+                  }`}
+                >
+                  {option.label} {option.count}
+                </button>
+              ))}
+            </div>
+            {draftIssueCounts.issue > 0 && (
+              <div className="mt-1.5 text-[11px] text-amber-800">
+                点击「只看有问题」后逐题核对；确认无误可点卡片右上角「已核查」移除提示。
+              </div>
+            )}
           </div>
 
           {draftSubjects.length > 1 && (
@@ -1674,7 +1836,7 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                 重点检查：缺少必要条件（例如积分路径 C 未定义）、多出或缺少因子（例如 1/(2πi)）、系数/指数/符号变化、答案与解析不一致。
               </li>
               <li>
-                发现疑点时直接在草稿里修改，或保留「待核查」标签；这一步不需要再调用 AI，也不消耗 Token。
+                发现疑点时直接用上方「草稿审查」的筛选按钮只看有问题题，修改后点「已核查」移除提示；这一步不需要再调用 AI，也不消耗 Token。
               </li>
               <li>
                 数学上拿不准时，用教材答案、手算或本地计算工具核对；AI 结果只作辅助，不作为最终依据。
@@ -1682,7 +1844,13 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
             </ol>
           </details>
 
-          {drafts.map((d, idx) => (
+          {visibleDraftEntries.length === 0 && (
+            <div className="rounded-xl border border-dashed border-slate-300 bg-white px-4 py-6 text-center text-xs text-slate-500">
+              当前筛选下没有题目，可能已经处理完；可以切回「全部」继续检查。
+            </div>
+          )}
+
+          {visibleDraftEntries.map(({ draft: d, index: idx }) => (
             <div key={idx} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
@@ -1741,13 +1909,25 @@ export const ImportView: React.FC<Props> = ({ banks, onImported, onNeedSettings 
                     ))}
                   </select>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => removeDraft(idx)}
-                  className="text-xs text-red-500 hover:bg-red-50 px-2 py-1 rounded-lg flex items-center gap-1"
-                >
-                  <Trash2 className="w-3.5 h-3.5" /> 移除
-                </button>
+                <div className="flex items-center gap-1.5">
+                  {(d.tags?.includes('待核查') || (d.warnings?.length || 0) > 0) && (
+                    <button
+                      type="button"
+                      onClick={() => markDraftReviewed(idx)}
+                      title="确认已人工核对，移除待核查标记和当前警告提示；不会修改题干、选项和答案"
+                      className="text-xs text-emerald-700 hover:bg-emerald-50 px-2 py-1 rounded-lg flex items-center gap-1"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" /> 已核查
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => removeDraft(idx)}
+                    className="text-xs text-red-500 hover:bg-red-50 px-2 py-1 rounded-lg flex items-center gap-1"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> 移除
+                  </button>
+                </div>
               </div>
 
               {(d.warnings?.length || 0) > 0 && (
