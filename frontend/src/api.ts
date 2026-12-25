@@ -253,14 +253,14 @@ export const api = {
   getImportJob: <Q = DraftImportQuestion>(jobId: string, since = 0) =>
     req<ImportJob<Q>>(`/api/imports/jobs/${jobId}?since=${since}`),
 
-  pauseImportJob: (jobId: string) =>
-    req<ImportJob>(`/api/imports/jobs/${jobId}/pause`, { method: 'POST' }),
+  pauseImportJob: <Q = DraftImportQuestion>(jobId: string) =>
+    req<ImportJob<Q>>(`/api/imports/jobs/${jobId}/pause`, { method: 'POST' }),
 
-  resumeImportJob: (jobId: string) =>
-    req<ImportJob>(`/api/imports/jobs/${jobId}/resume`, { method: 'POST' }),
+  resumeImportJob: <Q = DraftImportQuestion>(jobId: string) =>
+    req<ImportJob<Q>>(`/api/imports/jobs/${jobId}/resume`, { method: 'POST' }),
 
-  cancelImportJob: (jobId: string) =>
-    req<ImportJob>(`/api/imports/jobs/${jobId}/cancel`, { method: 'POST' }),
+  cancelImportJob: <Q = DraftImportQuestion>(jobId: string) =>
+    req<ImportJob<Q>>(`/api/imports/jobs/${jobId}/cancel`, { method: 'POST' }),
 
   commitImport: (payload: {
     bank_id: number

@@ -1890,7 +1890,10 @@ def review_question_with_context(
     target_prompt: str = "",
     target_qtype: str = "",
     target_options: Optional[list[str]] = None,
+    target_answer: str = "",
+    target_analysis: str = "",
     page_images: list[tuple[int, bytes]],
+    answer_page_images: Optional[list[tuple[int, bytes]]] = None,
     target_page: int,
     default_subject: str = "电路",
     model_override: Optional[str] = None,
@@ -1906,6 +1909,10 @@ def review_question_with_context(
     prefer_jpeg = _prefer_jpeg(settings)
     _, strict_rules = _strict_prompt_parts(strict_mode)
     page_list = "、".join(f"第{p}页" for p, _ in sorted(page_images, key=lambda item: item[0]))
+    answer_image_pages = list(answer_page_images or [])
+    answer_page_list = "、".join(
+        f"第{p}页" for p, _ in sorted(answer_image_pages, key=lambda item: item[0])
+    )
 
     system_prompt = (
         "你是严谨的试卷视觉校对专家。"
@@ -1924,14 +1931,24 @@ def review_question_with_context(
 {target_prompt or '（当前题干为空）'}
 当前已识别的选项：
 {target_options or '（无选项）'}
+当前识别到的答案：
+{target_answer or '（无答案）'}
+当前识别到的解析：
+{target_analysis or '（无解析）'}
+参考答案页：{answer_page_list or '未提供'}
 
 请只补全这一道题：
 1. 从这些相邻页面中学到目标题的完整题干；如果当前题干在页面底部被截断，必须把下一页的续写合并进来，但不要把下一题的内容写进目标题。
 2. 保留原有的题型、公式格式和选项；如果题号/大题信息识别正确，请原样返回。
    如果当前已提供选项，必须原样保留，不要因为图片里没有显示选项就报告“无选项内容”。
-3. 只输出目标这一道题，不要重新输出其他题目，不要自行求解或编造答案、解析。
+3. 只输出目标这一道题，不要重新输出其他题目。
 4. 如果无法可靠定位或仍无法补全，`complete` 设为 false，并在 `warnings` 说明原因。
 5. 严格保持原文，不要改写题干、补条件或添加归一化因子。
+6. 如果提供了参考答案页，请只在其中核对/定位目标题的答案和解析：
+   - 找到时返回 answer、analysis，并把 answer_matched 设为 true；
+   - 找不到时 answer、analysis 留空，answer_matched 设为 false，并写 warning；
+   - 只能依据参考答案页，不要自行求解或编造。
+   如果没有提供参考答案页，answer/analysis 留空，answer_matched 设为 false。
 
 输出 JSON：
 {{
@@ -1942,6 +1959,9 @@ def review_question_with_context(
     "question_number": "{target_question_number}",
     "prompt": "补全后的完整题干",
     "options": ["A. ...", "B. ..."],
+    "answer": "参考答案页中该题的标准答案",
+    "analysis": "参考答案页中该题的解析",
+    "answer_matched": true,
     "source_quote": "原文片段",
     "warnings": [],
     "complete": true
@@ -1954,6 +1974,18 @@ def review_question_with_context(
     for pno, png in page_images:
         role = "目标题起始页" if pno == target_page else ("上一页" if pno < target_page else "后续页")
         content.append({"type": "text", "text": f"【第 {pno} 页 · {role}】"})
+        content.append(
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": _bytes_to_data_url(
+                        png, max_side=max_side, prefer_jpeg=prefer_jpeg
+                    )
+                },
+            }
+        )
+    for pno, png in answer_image_pages:
+        content.append({"type": "text", "text": f"【第 {pno} 页 · 参考答案页】"})
         content.append(
             {
                 "type": "image_url",
@@ -2007,6 +2039,21 @@ def review_question_with_context(
         options = raw_options
     else:
         options = list(target_options or [])
+    has_answer_pages = bool(answer_image_pages)
+    if has_answer_pages:
+        answer = str(question.get("answer") or "").strip()
+        analysis = str(question.get("analysis") or "").strip()
+        raw_answer_matched = question.get("answer_matched")
+        if isinstance(raw_answer_matched, bool):
+            answer_matched = raw_answer_matched
+        else:
+            answer_matched = bool(answer or analysis)
+        if not answer and not analysis:
+            answer_matched = False
+    else:
+        answer = ""
+        analysis = ""
+        answer_matched = None
     result = {
         "target_id": target_id,
         "qtype": str(question.get("qtype") or target_qtype or "short").strip().lower(),
@@ -2017,6 +2064,9 @@ def review_question_with_context(
         ).strip(),
         "prompt": prompt,
         "options": options if isinstance(options, list) else [],
+        "answer": answer,
+        "analysis": analysis,
+        "answer_matched": answer_matched,
         "source_quote": str(question.get("source_quote") or "").strip(),
         "warnings": warnings,
         "complete": complete,

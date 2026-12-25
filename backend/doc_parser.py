@@ -234,12 +234,21 @@ def extract_docx_blocks(docx_path: Path) -> dict[str, Any]:
     }
 
 
-def cleanup_stale_uploads(max_age_hours: float = 24.0) -> int:
-    """Remove temporary upload files older than max_age_hours."""
+def cleanup_stale_uploads(
+    max_age_hours: float = 24.0,
+    keep_names: Optional[set[str]] = None,
+) -> int:
+    """Remove temporary upload files older than max_age_hours.
+
+    ``keep_names`` protects source files that imported questions still
+    reference, so long-lived bank questions remain available for AI review.
+    """
     cutoff = time.time() - max_age_hours * 3600.0
     removed = 0
     for p in UPLOADS_DIR.glob("*"):
         if not p.is_file():
+            continue
+        if keep_names and p.name in keep_names:
             continue
         try:
             if p.stat().st_mtime < cutoff:

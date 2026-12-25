@@ -74,6 +74,12 @@ export interface Question {
   rubric: string
   image_path: string
   source_file: string
+  source_token?: string
+  source_page?: number
+  source_paper_label?: string
+  source_section?: string
+  source_question_number?: string
+  source_answer_pages?: string
   tags: string[]
   created_at: string
   updated_at: string
@@ -131,6 +137,7 @@ export interface DraftImportQuestion {
   source_file?: string
   source_token?: string
   source_quote?: string
+  source_answer_pages?: string
   warnings?: string[]
 }
 
@@ -217,6 +224,9 @@ export interface ImportJobTask {
   target_prompt?: string
   target_qtype?: string
   target_options?: string[]
+  target_answer?: string
+  target_analysis?: string
+  target_answer_pages?: number[]
   context_before?: number
   context_after?: number
   default_subject: string
@@ -231,6 +241,9 @@ export interface ReviewSuggestion {
   question_number?: string
   prompt?: string
   options?: string[]
+  answer?: string
+  analysis?: string
+  answer_matched?: boolean | null
   source_quote?: string
   warnings?: string[]
   complete?: boolean

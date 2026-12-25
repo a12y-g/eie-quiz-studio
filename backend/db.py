@@ -34,6 +34,12 @@ QUESTIONS_TABLE_BODY = f"""
                 rubric TEXT NOT NULL DEFAULT '',
                 image_path TEXT NOT NULL DEFAULT '',
                 source_file TEXT NOT NULL DEFAULT '',
+                source_token TEXT NOT NULL DEFAULT '',
+                source_page INTEGER NOT NULL DEFAULT 0,
+                source_paper_label TEXT NOT NULL DEFAULT '',
+                source_section TEXT NOT NULL DEFAULT '',
+                source_question_number TEXT NOT NULL DEFAULT '',
+                source_answer_pages TEXT NOT NULL DEFAULT '',
                 tags_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
@@ -113,6 +119,26 @@ def _migrate_questions_for_multi() -> None:
         conn.close()
 
 
+def _ensure_question_source_columns() -> None:
+    """Add source-provenance columns to existing question tables."""
+    columns = {
+        "source_token": "TEXT NOT NULL DEFAULT ''",
+        "source_page": "INTEGER NOT NULL DEFAULT 0",
+        "source_paper_label": "TEXT NOT NULL DEFAULT ''",
+        "source_section": "TEXT NOT NULL DEFAULT ''",
+        "source_question_number": "TEXT NOT NULL DEFAULT ''",
+        "source_answer_pages": "TEXT NOT NULL DEFAULT ''",
+    }
+    with get_conn() as conn:
+        existing = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(questions)").fetchall()
+        }
+        for name, ddl in columns.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE questions ADD COLUMN {name} {ddl}")
+
+
 def init_db() -> None:
     _migrate_questions_for_multi()
     with get_conn() as conn:
@@ -153,7 +179,6 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_attempts_question ON attempts(question_id);
             """.replace("__QUESTIONS_TABLE_BODY__", QUESTIONS_TABLE_BODY)
         )
-
         # Default settings (do not overwrite existing values)
         defaults = {
             "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -170,6 +195,7 @@ def init_db() -> None:
             conn.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v)
             )
+    _ensure_question_source_columns()
 
 
 def get_settings() -> dict[str, str]:
@@ -238,6 +264,12 @@ def row_to_question(
         "rubric": row["rubric"],
         "image_path": row["image_path"],
         "source_file": row["source_file"],
+        "source_token": row["source_token"],
+        "source_page": row["source_page"],
+        "source_paper_label": row["source_paper_label"],
+        "source_section": row["source_section"],
+        "source_question_number": row["source_question_number"],
+        "source_answer_pages": row["source_answer_pages"],
         "tags": json.loads(row["tags_json"] or "[]"),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],

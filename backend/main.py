@@ -128,8 +128,16 @@ def _strict_import_meta(
 init_db()
 seed_initial_data()
 # Keep temporary source uploads long enough for 72-hour local drafts to be
-# reviewed by AI.  Imported banks do not depend on these temporary files.
-cleanup_stale_uploads(max_age_hours=168.0)
+# reviewed by AI.  Uploads referenced by imported questions are retained so
+# the bank can still be reviewed later from the source PDF.
+with get_conn() as _conn:
+    _referenced_source_tokens = {
+        row["source_token"]
+        for row in _conn.execute(
+            "SELECT DISTINCT source_token FROM questions WHERE source_token <> ''"
+        ).fetchall()
+    }
+cleanup_stale_uploads(max_age_hours=168.0, keep_names=_referenced_source_tokens)
 
 app = FastAPI(title="电子信息刷题工坊 API", version="1.0.0")
 
@@ -704,6 +712,9 @@ class ImportJobTask(BaseModel):
     target_prompt: str = ""
     target_qtype: str = ""
     target_options: list[str] = []
+    target_answer: str = ""
+    target_analysis: str = ""
+    target_answer_pages: list[int] = []
     context_before: int = 1
     context_after: int = 1
 
@@ -2183,6 +2194,7 @@ def _run_vision_exam_job_task(
                 "answer_matched": answer_matched,
                 "source_file": source_name,
                 "source_token": task.file_token,
+                "source_answer_pages": ",".join(str(p) for p in a_pages),
             }
             normalize_judgment_question(normalized_item)
             normalize_multi_select_question(normalized_item)
@@ -2267,6 +2279,18 @@ def _run_import_job(job: ImportJob) -> None:
                         (page_number, render_pdf_page(pdf_path, page_number - 1, zoom=task.zoom))
                         for page_number in range(first_page, last_page + 1)
                     ]
+                    answer_page_images = []
+                    for answer_page in task.target_answer_pages:
+                        if not (1 <= answer_page <= page_count):
+                            continue
+                        answer_page_images.append(
+                            (
+                                answer_page,
+                                render_pdf_page(
+                                    pdf_path, answer_page - 1, zoom=task.zoom
+                                ),
+                            )
+                        )
                     suggestion = review_question_with_context(
                         target_id=target_id,
                         target_paper_label=task.target_paper_label,
@@ -2275,11 +2299,25 @@ def _run_import_job(job: ImportJob) -> None:
                         target_prompt=task.target_prompt,
                         target_qtype=task.target_qtype,
                         target_options=task.target_options,
+                        target_answer=task.target_answer,
+                        target_analysis=task.target_analysis,
                         page_images=page_images,
+                        answer_page_images=answer_page_images,
                         target_page=target_page,
                         default_subject=task.default_subject,
                         strict_mode=task.strict_mode,
                     )
+                    if suggestion.get("answer_matched"):
+                        answer_info = {
+                            "qtype": suggestion.get("qtype") or task.target_qtype,
+                            "options": suggestion.get("options") or task.target_options,
+                            "answer": suggestion.get("answer") or "",
+                        }
+                        normalize_judgment_question(answer_info)
+                        normalize_multi_select_question(answer_info)
+                        suggestion["qtype"] = answer_info.get("qtype")
+                        suggestion["options"] = answer_info.get("options") or []
+                        suggestion["answer"] = answer_info.get("answer") or ""
                     suggestion["target_id"] = target_id
                     job.add_questions([suggestion])
                 except Exception as e:
@@ -2436,7 +2474,9 @@ def commit_import(payload: CommitImportReq):
         if payload.skip_duplicates or payload.update_existing_answers:
             rows = conn.execute(
                 """
-                SELECT id, prompt, answer, answer_source, analysis, rubric
+                SELECT id, prompt, answer, answer_source, analysis, rubric,
+                       source_file, source_token, source_page, source_paper_label,
+                       source_section, source_question_number, source_answer_pages
                 FROM questions WHERE bank_id = ?
                 """,
                 (payload.bank_id,),
@@ -2450,6 +2490,13 @@ def commit_import(payload: CommitImportReq):
                     "answer_source": row["answer_source"] or "manual",
                     "analysis": row["analysis"] or "",
                     "rubric": row["rubric"] or "",
+                    "source_file": row["source_file"] or "",
+                    "source_token": row["source_token"] or "",
+                    "source_page": row["source_page"] or 0,
+                    "source_paper_label": row["source_paper_label"] or "",
+                    "source_section": row["source_section"] or "",
+                    "source_question_number": row["source_question_number"] or "",
+                    "source_answer_pages": row["source_answer_pages"] or "",
                 }
 
         for item in payload.questions:
@@ -2470,9 +2517,47 @@ def commit_import(payload: CommitImportReq):
             answer = judgment_item.get("answer") or ""
             incoming_analysis = str(item.get("analysis") or "").strip()
             incoming_rubric = str(item.get("rubric") or "").strip()
+            try:
+                incoming_source_page = int(item.get("page_number") or 0)
+            except (TypeError, ValueError):
+                incoming_source_page = 0
+            raw_answer_pages = item.get("source_answer_pages")
+            if isinstance(raw_answer_pages, list):
+                incoming_answer_pages = ",".join(
+                    str(p) for p in raw_answer_pages if str(p).strip()
+                )
+            else:
+                incoming_answer_pages = str(raw_answer_pages or "").strip()
+            incoming_source = {
+                "source_file": str(
+                    item.get("source_file") or payload.source_file or ""
+                ).strip(),
+                "source_token": str(item.get("source_token") or "").strip(),
+                "source_page": incoming_source_page,
+                "source_paper_label": str(
+                    item.get("paper_label") or item.get("source_paper_label") or ""
+                ).strip(),
+                "source_section": str(item.get("section") or "").strip(),
+                "source_question_number": str(
+                    item.get("question_number") or item.get("source_question_number") or ""
+                ).strip(),
+                "source_answer_pages": incoming_answer_pages,
+            }
 
             existing = existing_by_prompt.get(fp)
             if existing is not None:
+                source_patch = {
+                    key: value
+                    for key, value in incoming_source.items()
+                    if value and not existing.get(key)
+                }
+                if source_patch:
+                    set_clause = ", ".join(f"{key} = ?" for key in source_patch)
+                    conn.execute(
+                        f"UPDATE questions SET {set_clause}, updated_at = ? WHERE id = ?",
+                        (*source_patch.values(), ts, existing["id"]),
+                    )
+                    existing.update(source_patch)
                 if payload.update_existing_answers:
                     existing_answer = str(existing.get("answer") or "").strip()
                     existing_analysis = str(existing.get("analysis") or "").strip()
@@ -2526,8 +2611,10 @@ def commit_import(payload: CommitImportReq):
                 INSERT INTO questions (
                     bank_id, qtype, subject, chapter, difficulty, prompt, options_json,
                     answer, answer_source, analysis, rubric, image_path, source_file,
+                    source_token, source_page, source_paper_label, source_section,
+                    source_question_number, source_answer_pages,
                     tags_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     payload.bank_id,
@@ -2543,6 +2630,12 @@ def commit_import(payload: CommitImportReq):
                     str(item.get("rubric") or "").strip(),
                     str(item.get("image_path") or "").strip(),
                     str(item.get("source_file") or payload.source_file or "").strip(),
+                    incoming_source["source_token"],
+                    incoming_source["source_page"],
+                    incoming_source["source_paper_label"],
+                    incoming_source["source_section"],
+                    incoming_source["source_question_number"],
+                    incoming_source["source_answer_pages"],
                     json.dumps(tags, ensure_ascii=False),
                     ts,
                     ts,
@@ -2555,6 +2648,7 @@ def commit_import(payload: CommitImportReq):
                 "answer_source": str(item.get("answer_source") or "manual"),
                 "analysis": incoming_analysis,
                 "rubric": incoming_rubric,
+                **incoming_source,
             }
     return {
         "ok": True,

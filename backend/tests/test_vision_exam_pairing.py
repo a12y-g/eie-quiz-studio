@@ -232,6 +232,78 @@ class VisionExamPairingTests(unittest.TestCase):
         self.assertEqual(result["warnings"], [])
         self.assertTrue(result["complete"])
         self.assertEqual(result["options"], ["A. 对", "B. 错"])
+        self.assertEqual(result["answer"], "")
+        self.assertEqual(result["analysis"], "")
+        self.assertIsNone(result["answer_matched"])
+
+    def test_review_question_with_context_uses_answer_pages(self):
+        raw = json.dumps(
+            {
+                "question": {
+                    "qtype": "single",
+                    "paper_label": "复变函数考试试题（五）",
+                    "section": "一、判断题",
+                    "question_number": "9",
+                    "prompt": "若 $z_0$ 是 $f(z)$ 的一级极点，则它是 $1/f(z)$ 的可去奇点。",
+                    "options": ["A. 对", "B. 错"],
+                    "answer": "B",
+                    "analysis": "一级极点对应倒函数的可去奇点需要特判。",
+                    "answer_matched": True,
+                    "source_quote": "若 z0 是 f(z) 的一级极点",
+                    "warnings": [],
+                    "complete": True,
+                }
+            },
+            ensure_ascii=False,
+        )
+        fake_response = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content=raw),
+                    finish_reason="stop",
+                )
+            ]
+        )
+        with (
+            patch.object(
+                ai_service,
+                "_build_client",
+                return_value=(
+                    object(),
+                    {
+                        "import_model": "fake-vision",
+                        "max_image_size": "1200",
+                        "image_format": "jpeg",
+                        "fast_mode": "1",
+                    },
+                ),
+            ),
+            patch.object(
+                ai_service,
+                "_bytes_to_data_url",
+                return_value="data:image/png;base64,ZmFrZQ==",
+            ),
+            patch.object(
+                ai_service,
+                "_create_chat_completion",
+                return_value=fake_response,
+            ),
+        ):
+            result = review_question_with_context(
+                target_id="draft-1",
+                target_paper_label="复变函数考试试题（五）",
+                target_section="一、判断题",
+                target_question_number="9",
+                target_prompt="若 $z_0$ 是 $f(z)$ 的一级极点，则",
+                target_qtype="single",
+                target_answer="",
+                page_images=[(7, b"fake")],
+                answer_page_images=[(35, b"fake"), (36, b"fake")],
+                target_page=7,
+            )
+        self.assertEqual(result["answer"], "B")
+        self.assertEqual(result["analysis"], "一级极点对应倒函数的可去奇点需要特判。")
+        self.assertTrue(result["answer_matched"])
 
     def test_section_canonicalization_and_cross_punctuation_merge(self):
         self.assertEqual(_canonical_section("一、判断题（20 分）："), "judge")
